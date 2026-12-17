@@ -11,8 +11,8 @@ use crate::engine::wasapi::AudioDevice;
 use crate::importer::MEDIA_EXTENSIONS;
 use crate::language::default_labels;
 use crate::library::{RecordingDetail, RecordingSummary};
-use crate::settings::{RecordMode, THEMES};
-use crate::ui::i18n::{strings, theme_name, tour_steps};
+use crate::settings::{DictationHotkey, DictationMode, RecordMode, THEMES};
+use crate::ui::i18n::{strings, theme_name};
 use crate::ui::icons::{paint_cronista_logo, paint_icon, Icon};
 use crate::ui::pointer_reentry;
 use crate::ui::theme::{apply_to_egui, palette_for, ThemePalette};
@@ -26,6 +26,7 @@ use egui::{
     pos2, vec2, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
     Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2,
 };
+use crate::ui::dictation_intro::{show_visual_guide_modal, IntroAction};
 use crate::ui::editor::{Editor, EditorAction, EditorTarget};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -113,8 +114,18 @@ pub struct CronistaApp {
     subtitling: HashMap<String, (f64, Option<u64>)>,
 
     theme_menu_open: bool,
-    tour_open: bool,
-    tour_step: usize,
+    dictation_menu_open: bool,
+    dictation_enabled: bool,
+    dictation_mode: DictationMode,
+    dictation_hotkey: DictationHotkey,
+    close_to_tray: bool,
+    dictation_save_session: bool,
+    dictation_active: bool,
+    dictation_hotkey_ok: bool,
+    last_dictation: Option<String>,
+    guide_open: bool,
+    guide_chapter: usize,
+    guide_started: f64,
     banner: Option<String>,
     toast: Option<Toast>,
     ram_mb: f64,
@@ -202,8 +213,18 @@ impl CronistaApp {
             editor_queue: VecDeque::new(),
             subtitling: HashMap::new(),
             theme_menu_open: false,
-            tour_open: !settings.tour_seen,
-            tour_step: 0,
+            dictation_menu_open: false,
+            dictation_enabled: settings.dictation_enabled,
+            dictation_mode: settings.dictation_mode,
+            dictation_hotkey: settings.dictation_hotkey,
+            close_to_tray: settings.close_to_tray,
+            dictation_save_session: settings.dictation_save_session,
+            dictation_active: false,
+            dictation_hotkey_ok: true,
+            last_dictation: None,
+            guide_open: !settings.dictation_intro_seen || !settings.tour_seen,
+            guide_chapter: 0,
+            guide_started: 0.0,
             banner,
             toast: None,
             ram_mb: current_ram_mb(),
@@ -214,6 +235,24 @@ impl CronistaApp {
             deck_hovered: false,
             smoothed_audio_level: 0.0,
         })
+    }
+
+    fn enter_floating_dictation(&mut self, ctx: &egui::Context) {
+        if !self.dictation_enabled {
+            self.dictation_enabled = true;
+            self.ctrl.save_dictation_settings(
+                self.dictation_enabled,
+                self.dictation_mode,
+                self.dictation_hotkey,
+                self.close_to_tray,
+                self.selected_mic.as_deref(),
+                &self.lang,
+            );
+        }
+        self.dictation_menu_open = false;
+        self.theme_menu_open = false;
+        self.ctrl.set_dictation_floating_pill(true);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -401,8 +440,38 @@ impl CronistaApp {
                         self.subtitling.remove(&id);
                     }
                 }
+                UiEvent::ShowMainWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                UiEvent::QuitRequested => {
+                    if self.ctrl.request_close() {
+                        self.ctrl.shutdown_dictation();
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                UiEvent::DictationHotkeyStatus { ok, .. } => {
+                    self.dictation_hotkey_ok = ok;
+                }
+                UiEvent::DictationActive(active) => {
+                    self.dictation_active = active;
+                }
+                UiEvent::DictationTranscribed(txt) => {
+                    self.last_dictation = Some(txt);
+                }
+                UiEvent::DictationSessionUpdated { id } => {
+                    self.refresh_list();
+                    if self.selected_id.as_deref() == Some(id.as_str()) {
+                        self.select_recording(&id);
+                    }
+                }
                 UiEvent::CloseApproved => {
+                    self.ctrl.shutdown_dictation();
                     self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -512,7 +581,14 @@ impl CronistaApp {
 
                         // Modern internal Close / Maximize / Minimize buttons
                         if window_control_button(ui, Icon::WinClose, p, true).clicked() {
-                            if self.ctrl.request_close() {
+                            if self.close_to_tray
+                                && self.dictation_enabled
+                                && self.phase == Phase::Idle
+                                && self.importing.is_none()
+                            {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                            } else if self.ctrl.request_close() {
+                                self.ctrl.shutdown_dictation();
                                 self.allow_close = true;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
@@ -552,11 +628,116 @@ impl CronistaApp {
                             self.ctrl.open_recordings_folder();
                         }
                         if nav(ui, Icon::Help, s.help).clicked() {
-                            self.tour_step = 0;
-                            self.tour_open = true;
+                            self.guide_chapter = 0;
+                            self.guide_started = 0.0;
+                            self.guide_open = true;
+                            self.theme_menu_open = false;
+                            self.dictation_menu_open = false;
                         }
                         if nav(ui, Icon::Palette, s.theme).clicked() {
                             self.theme_menu_open = !self.theme_menu_open;
+                            if self.theme_menu_open {
+                                self.dictation_menu_open = false;
+                            }
+                        }
+                        // Prominent accent-tinted Dictation button in top bar
+                        {
+                            let font = semibold(12.5);
+                            let label = if compact { "" } else { s.dictation };
+                            let galley = ui.painter().layout_no_wrap(
+                                label.to_string(),
+                                font.clone(),
+                                p.text,
+                            );
+                            let w = if compact {
+                                32.0
+                            } else {
+                                10.0 + 7.0 + 6.0 + 14.0 + 6.0 + galley.size().x + 12.0
+                            };
+                            let (dr, dict_resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+                            let dict_resp = dict_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "{} ({})",
+                                    s.dictation_title,
+                                    self.dictation_hotkey.label()
+                                ));
+                            let active_style =
+                                self.dictation_menu_open || self.dictation_active || dict_resp.hovered();
+                            let fill = if self.dictation_active {
+                                p.rec_soft
+                            } else if active_style {
+                                p.accent_soft
+                            } else {
+                                Color32::from_rgba_unmultiplied(
+                                    p.accent.r(),
+                                    p.accent.g(),
+                                    p.accent.b(),
+                                    26,
+                                )
+                            };
+                            let stroke_col = if self.dictation_active {
+                                p.rec
+                            } else if active_style {
+                                p.accent
+                            } else {
+                                Color32::from_rgba_unmultiplied(
+                                    p.accent.r(),
+                                    p.accent.g(),
+                                    p.accent.b(),
+                                    110,
+                                )
+                            };
+                            ui.painter().rect(
+                                dr,
+                                CornerRadius::same(8),
+                                fill,
+                                Stroke::new(1.0_f32, stroke_col),
+                                egui::StrokeKind::Inside,
+                            );
+                            if compact {
+                                paint_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(dr.center(), Vec2::splat(15.0)),
+                                    Icon::Mic,
+                                    p.accent_text,
+                                );
+                            } else {
+                                let dot_col = if self.dictation_active {
+                                    p.rec
+                                } else if self.dictation_enabled && self.dictation_hotkey_ok {
+                                    p.ok
+                                } else {
+                                    p.text3
+                                };
+                                ui.painter().circle_filled(
+                                    pos2(dr.left() + 12.5, dr.center().y),
+                                    3.2,
+                                    dot_col,
+                                );
+                                paint_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(
+                                        pos2(dr.left() + 26.0, dr.center().y),
+                                        Vec2::splat(14.0),
+                                    ),
+                                    Icon::Mic,
+                                    p.accent_text,
+                                );
+                                ui.painter().text(
+                                    pos2(dr.left() + 38.0, dr.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    label,
+                                    font,
+                                    p.text,
+                                );
+                            }
+                            if dict_resp.clicked() {
+                                self.dictation_menu_open = !self.dictation_menu_open;
+                                if self.dictation_menu_open {
+                                    self.theme_menu_open = false;
+                                }
+                            }
                         }
                         ui.add_space(6.0);
 
@@ -623,6 +804,9 @@ impl CronistaApp {
                 (p.warn, p.surface2, p.text2, txt)
             }
             Phase::Idle => {
+                if self.dictation_active {
+                    return (p.rec, p.rec_soft, p.rec_text, s.dictation_listening.into());
+                }
                 if let Some(imp) = &self.importing {
                     let pct = (imp.progress * 100.0).round() as u32;
                     return (p.warn, p.surface2, p.text2, format!("{} {pct}%", s.transcription));
@@ -779,6 +963,7 @@ impl CronistaApp {
                         let mut clicked_id = None;
                         for item in &self.items {
                             let selected = self.selected_id.as_deref() == Some(item.id.as_str());
+                            let is_dictation = item.kind == "dictation";
                             let is_audio_only = item.kind == "audio_recording" || item.kind == "audio";
                             let resp = Frame::new()
                                 .fill(if selected { p.surface2 } else { p.bg.gamma_multiply(0.55) })
@@ -794,7 +979,13 @@ impl CronistaApp {
                                         // Crisp media-type icon badge
                                         let (badge_r, _) =
                                             ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                                        let (b_bg, b_fg, b_ic) = if is_audio_only {
+                                        let (b_bg, b_fg, b_ic) = if is_dictation {
+                                            (
+                                                Color32::from_rgba_unmultiplied(p.ok.r(), p.ok.g(), p.ok.b(), 28),
+                                                p.ok,
+                                                Icon::Mic,
+                                            )
+                                        } else if is_audio_only {
                                             (p.computer_bg, p.computer, Icon::Waveform)
                                         } else {
                                             (p.accent_soft, p.accent_text, Icon::Monitor)
@@ -819,26 +1010,50 @@ impl CronistaApp {
                                             ui.add_space(2.0);
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 5.0;
-                                                Frame::new()
-                                                    .fill(p.surface3)
-                                                    .corner_radius(CornerRadius::same(4))
-                                                    .inner_margin(Margin::symmetric(5, 1))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            RichText::new(format_clock(item.duration_seconds))
-                                                                .font(FontId::monospace(10.5))
-                                                                .color(p.text2),
-                                                        );
-                                                    });
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{} · {}",
-                                                        short_date(&item.created_at),
-                                                        format_size(item.size_bytes)
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(p.text3),
-                                                );
+                                                if is_dictation {
+                                                    Frame::new()
+                                                        .fill(Color32::from_rgba_unmultiplied(
+                                                            p.ok.r(),
+                                                            p.ok.g(),
+                                                            p.ok.b(),
+                                                            24,
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(4))
+                                                        .inner_margin(Margin::symmetric(5, 1))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new(s.kind_dictation)
+                                                                    .font(semibold(10.0))
+                                                                    .color(p.ok),
+                                                            );
+                                                        });
+                                                    ui.label(
+                                                        RichText::new(short_date(&item.created_at))
+                                                            .size(11.0)
+                                                            .color(p.text3),
+                                                    );
+                                                } else {
+                                                    Frame::new()
+                                                        .fill(p.surface3)
+                                                        .corner_radius(CornerRadius::same(4))
+                                                        .inner_margin(Margin::symmetric(5, 1))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new(format_clock(item.duration_seconds))
+                                                                    .font(FontId::monospace(10.5))
+                                                                    .color(p.text2),
+                                                            );
+                                                        });
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} · {}",
+                                                            short_date(&item.created_at),
+                                                            format_size(item.size_bytes)
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(p.text3),
+                                                    );
+                                                }
                                             });
                                         });
                                     });
@@ -1342,6 +1557,108 @@ impl CronistaApp {
                         // the record button shows, so it is also left out when it does not fit
                         // beside the mode switcher.
                         let Some((badge_dot, badge_bg, badge_fg, badge_txt)) = badge else {
+                            // Prominent hero launch pill for standalone Floating Dictation mode
+                            let label_font = semibold(12.5);
+                            let hk_font = FontId::proportional(11.0);
+                            let hk_str = self.dictation_hotkey.label();
+                            let lbl_galley = ui.painter().layout_no_wrap(
+                                s.dictation_floating_btn.to_string(),
+                                label_font.clone(),
+                                p.text,
+                            );
+                            let hk_galley = ui.painter().layout_no_wrap(
+                                hk_str.to_string(),
+                                hk_font.clone(),
+                                p.text2,
+                            );
+                            let full_w = 12.0 + 15.0 + 7.0 + lbl_galley.size().x + 8.0 + hk_galley.size().x + 14.0 + 10.0;
+                            let show_hk = ui.available_width() >= full_w + 8.0;
+                            let pill_w = if show_hk {
+                                full_w
+                            } else {
+                                12.0 + 15.0 + 7.0 + lbl_galley.size().x + 12.0
+                            };
+                            if ui.available_width() >= pill_w {
+                                let (fr, fresp) =
+                                    ui.allocate_exact_size(vec2(pill_w, 34.0), Sense::click());
+                                let fresp = fresp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(s.dictation_floating_tip);
+                                let hov = fresp.hovered();
+                                let bg = if hov {
+                                    Color32::from_rgba_unmultiplied(
+                                        p.accent.r(),
+                                        p.accent.g(),
+                                        p.accent.b(),
+                                        56,
+                                    )
+                                } else {
+                                    Color32::from_rgba_unmultiplied(
+                                        p.accent.r(),
+                                        p.accent.g(),
+                                        p.accent.b(),
+                                        34,
+                                    )
+                                };
+                                let border = if hov {
+                                    p.accent
+                                } else {
+                                    Color32::from_rgba_unmultiplied(
+                                        p.accent.r(),
+                                        p.accent.g(),
+                                        p.accent.b(),
+                                        150,
+                                    )
+                                };
+                                ui.painter().rect(
+                                    fr,
+                                    CornerRadius::same(10),
+                                    bg,
+                                    Stroke::new(1.0_f32, border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                paint_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(
+                                        pos2(fr.left() + 19.0, fr.center().y),
+                                        Vec2::splat(15.0),
+                                    ),
+                                    Icon::Mic,
+                                    p.accent_text,
+                                );
+                                ui.painter().text(
+                                    pos2(fr.left() + 33.0, fr.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    s.dictation_floating_btn,
+                                    label_font,
+                                    p.text,
+                                );
+                                if show_hk {
+                                    let hk_w = hk_galley.size().x + 12.0;
+                                    let hk_r = Rect::from_min_size(
+                                        pos2(fr.right() - hk_w - 8.0, fr.center().y - 10.0),
+                                        vec2(hk_w, 20.0),
+                                    );
+                                    ui.painter().rect(
+                                        hk_r,
+                                        CornerRadius::same(6),
+                                        p.bg,
+                                        Stroke::new(1.0_f32, p.border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        hk_r.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        hk_str,
+                                        hk_font,
+                                        p.text2,
+                                    );
+                                }
+                                if fresp.clicked() {
+                                    let c = ui.ctx().clone();
+                                    self.enter_floating_dictation(&c);
+                                }
+                            }
                             return;
                         };
                         let badge_font = FontId::monospace(10.5);
@@ -1546,6 +1863,10 @@ impl CronistaApp {
                                                 .clicked()
                                             {
                                                 self.selected_mic = Some(m.id.clone());
+                                                self.ctrl.sync_dictation_runtime(
+                                                    self.selected_mic.as_deref(),
+                                                    &self.lang,
+                                                );
                                             }
                                         }
                                     });
@@ -2028,7 +2349,33 @@ impl CronistaApp {
 
                 // Metadata
                 ui.horizontal(|ui| {
-                    if rec.kind == "audio_recording" {
+                    if rec.is_dictation() {
+                        Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(p.ok.r(), p.ok.g(), p.ok.b(), 26))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let (ic_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                                    paint_icon(ui.painter(), ic_r, Icon::Mic, p.ok);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · {}",
+                                            s.kind_dictation,
+                                            if rec.segments.len() == 1 {
+                                                "1 prompt".to_string()
+                                            } else {
+                                                format!("{} prompts", rec.segments.len())
+                                            }
+                                        ))
+                                        .font(semibold(11.0))
+                                        .color(p.ok),
+                                    );
+                                });
+                            });
+                    } else if rec.kind == "audio_recording" {
                         Frame::new()
                             .fill(p.computer_bg)
                             .corner_radius(CornerRadius::same(6))
@@ -2058,16 +2405,21 @@ impl CronistaApp {
                                 );
                             });
                     }
-                    ui.label(
-                        RichText::new(format!(
+                    let meta = if rec.is_dictation() {
+                        format!(
+                            "{} · {}",
+                            short_date(&rec.created_at),
+                            format_size(rec.size_bytes)
+                        )
+                    } else {
+                        format!(
                             "{} · {} · {}",
                             short_date(&rec.created_at),
                             format_clock(rec.duration_seconds),
                             format_size(rec.size_bytes)
-                        ))
-                        .size(12.5)
-                        .color(p.text3),
-                    );
+                        )
+                    };
+                    ui.label(RichText::new(meta).size(12.5).color(p.text3));
                 });
 
                 ui.add_space(16.0);
@@ -2075,9 +2427,11 @@ impl CronistaApp {
                 // Action bar with primary coral Play button + tactile studio tool buttons
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    if action_button_styled(ui, Icon::Play, s.play, true, true, None, p).clicked() {
-                        if let Err(e) = self.ctrl.play(&rec.id) {
-                            self.show_toast(e, true);
+                    if !rec.is_dictation() {
+                        if action_button_styled(ui, Icon::Play, s.play, true, true, None, p).clicked() {
+                            if let Err(e) = self.ctrl.play(&rec.id) {
+                                self.show_toast(e, true);
+                            }
                         }
                     }
                     if action_button(ui, Icon::Folder, s.reveal, true, None, p).clicked() {
@@ -2104,7 +2458,10 @@ impl CronistaApp {
                         }
                     }
                     let idle = self.phase == Phase::Idle && self.importing.is_none();
-                    if action_button(ui, Icon::Retry, s.transcribe_again, idle, None, p).clicked() && idle {
+                    if !rec.is_dictation()
+                        && action_button(ui, Icon::Retry, s.transcribe_again, idle, None, p).clicked()
+                        && idle
+                    {
                         self.editor_queue.push_back(EditorTarget {
                             path: PathBuf::from(&rec.video_path),
                             replace: Some(rec.id.clone()),
@@ -2474,6 +2831,235 @@ impl CronistaApp {
             self.theme_menu_open = open;
         }
 
+        // Global dictation settings popover
+        if self.dictation_menu_open {
+            let mut open = self.dictation_menu_open;
+            let mut changed = false;
+            egui::Window::new(s.dictation_title)
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(370.0)
+                .anchor(egui::Align2::RIGHT_TOP, vec2(-16.0, 58.0))
+                .show(ctx, |ui| {
+                    ui.set_min_width(350.0);
+                    ui.add_space(4.0);
+
+                    // Enable toggle + live shortcut badge
+                    ui.horizontal(|ui| {
+                        if toggle_pill(
+                            ui,
+                            &mut self.dictation_enabled,
+                            s.dictation_enable,
+                            true,
+                            false,
+                            p,
+                        )
+                        .clicked()
+                        {
+                            changed = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let badge_col = if !self.dictation_enabled {
+                                p.text3
+                            } else if self.dictation_hotkey_ok {
+                                p.ok
+                            } else {
+                                p.warn
+                            };
+                            Frame::new()
+                                .fill(p.surface2)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(self.dictation_hotkey.label())
+                                            .font(semibold(11.5))
+                                            .color(badge_col),
+                                    );
+                                });
+                        });
+                    });
+
+                    if self.dictation_enabled && !self.dictation_hotkey_ok {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(s.dictation_hotkey_conflict)
+                                .size(12.0)
+                                .color(p.warn),
+                        );
+                    }
+
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(s.dictation_mode)
+                            .font(semibold(12.0))
+                            .color(p.text2),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        for (mode, label) in [
+                            (DictationMode::Toggle, s.dictation_toggle),
+                            (DictationMode::PushToTalk, s.dictation_ptt),
+                        ] {
+                            let selected = self.dictation_mode == mode;
+                            if ghost_button(ui, None, label, p, selected).clicked() && !selected {
+                                self.dictation_mode = mode;
+                                changed = true;
+                            }
+                        }
+                    });
+
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(s.dictation_hotkey)
+                            .font(semibold(12.0))
+                            .color(p.text2),
+                    );
+                    ui.add_space(6.0);
+                    egui::Grid::new("dictation_hotkeys_grid")
+                        .spacing(vec2(6.0, 6.0))
+                        .show(ui, |ui| {
+                            for (idx, &hk) in DictationHotkey::ALL.iter().enumerate() {
+                                let selected = self.dictation_hotkey == hk;
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(vec2(166.0, 32.0), Sense::click());
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let bg = if selected || resp.hovered() {
+                                    p.surface2
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let stroke = if selected {
+                                    Stroke::new(1.0_f32, p.accent)
+                                } else {
+                                    Stroke::new(1.0_f32, p.border)
+                                };
+                                ui.painter().rect(
+                                    rect,
+                                    CornerRadius::same(8),
+                                    bg,
+                                    stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    hk.label(),
+                                    FontId::proportional(12.5),
+                                    if selected || resp.hovered() { p.text } else { p.text2 },
+                                );
+                                if resp.clicked() && !selected {
+                                    self.dictation_hotkey = hk;
+                                    changed = true;
+                                }
+                                if idx % 2 == 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+
+                    ui.add_space(12.0);
+                    if toggle_pill(
+                        ui,
+                        &mut self.close_to_tray,
+                        s.dictation_close_to_tray,
+                        true,
+                        false,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        changed = true;
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if toggle_pill(
+                            ui,
+                            &mut self.dictation_save_session,
+                            s.dictation_save_session,
+                            true,
+                            false,
+                            p,
+                        )
+                        .clicked()
+                        {
+                            self.ctrl
+                                .save_dictation_save_session(self.dictation_save_session);
+                        }
+                        if self.dictation_save_session && self.ctrl.has_active_dictation_session() {
+                            if ghost_button(ui, None, s.dictation_new_session, p, false).clicked() {
+                                self.ctrl.reset_dictation_session();
+                                self.show_toast(s.dictation_session_reset, false);
+                            }
+                        }
+                    });
+
+                    if let Some(last) = self.last_dictation.clone() {
+                        ui.add_space(12.0);
+                        Frame::new()
+                            .fill(p.bg)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(s.dictation_last)
+                                            .font(semibold(11.0))
+                                            .color(p.text3),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ghost_button(ui, Some(Icon::Copy), s.copy, p, false)
+                                            .clicked()
+                                            && self.ctrl.copy_plain_text(&last).is_ok()
+                                        {
+                                            self.show_toast(s.dictation_copied, false);
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(&last).size(12.5).color(p.text));
+                            });
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if solid_button(ui, s.dictation_floating_cta, p.accent, Color32::WHITE)
+                            .on_hover_text(s.dictation_floating_tip)
+                            .clicked()
+                        {
+                            self.enter_floating_dictation(ctx);
+                        }
+                        if ghost_button(ui, Some(Icon::Help), s.dictation_intro_how, p, false)
+                            .clicked()
+                        {
+                            self.dictation_menu_open = false;
+                            self.guide_chapter = 0;
+                            self.guide_started = 0.0;
+                            self.guide_open = true;
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(s.dictation_tip).size(11.5).color(p.text3));
+                });
+            if changed {
+                self.ctrl.save_dictation_settings(
+                    self.dictation_enabled,
+                    self.dictation_mode,
+                    self.dictation_hotkey,
+                    self.close_to_tray,
+                    self.selected_mic.as_deref(),
+                    &self.lang,
+                );
+            }
+            self.dictation_menu_open = open;
+        }
+
         // Delete confirmation dialog
         if self.confirm_delete_open {
             if let Some(rec) = self.detail.clone() {
@@ -2516,51 +3102,26 @@ impl CronistaApp {
             }
         }
 
-        // Guided tour modal
-        if self.tour_open {
-            let steps = tour_steps(&self.lang);
-            let idx = self.tour_step.min(steps.len().saturating_sub(1));
-            let (title, body) = steps[idx];
-            egui::Window::new(format!("{} · {} {} {}", s.help, idx + 1, s.of, steps.len()))
-                .collapsible(false)
-                .resizable(false)
-                .default_width(380.0)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(title).font(semibold(16.0)).color(p.text));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(body).size(13.5).color(p.text2));
-                    ui.add_space(14.0);
-                    ui.add(
-                        egui::ProgressBar::new((idx + 1) as f32 / steps.len() as f32)
-                            .desired_height(3.0),
-                    );
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if idx + 1 < steps.len() && ghost_button(ui, None, s.skip, p, false).clicked() {
-                            self.tour_open = false;
-                            self.ctrl
-                                .save_preferences(None, Some(true), None, None, None, None, None);
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let next_label = if idx + 1 == steps.len() { s.done } else { s.next };
-                            if solid_button(ui, next_label, p.text, p.bg).clicked() {
-                                if idx + 1 == steps.len() {
-                                    self.tour_open = false;
-                                    self.ctrl.save_preferences(
-                                        None, Some(true), None, None, None, None, None,
-                                    );
-                                } else {
-                                    self.tour_step += 1;
-                                }
-                            }
-                            if idx > 0 && ghost_button(ui, None, s.back, p, false).clicked() {
-                                self.tour_step -= 1;
-                            }
-                        });
-                    });
-                });
+        // Unified 4-chapter animated Visual Guide modal (replaces legacy text-only tour)
+        if self.guide_open {
+            match show_visual_guide_modal(
+                ctx,
+                &mut self.guide_open,
+                &mut self.guide_chapter,
+                &mut self.guide_started,
+                self.dictation_hotkey,
+                s,
+                p,
+            ) {
+                IntroAction::Dismiss => {
+                    self.ctrl.mark_dictation_intro_seen();
+                }
+                IntroAction::TryFloating => {
+                    self.ctrl.mark_dictation_intro_seen();
+                    self.enter_floating_dictation(ctx);
+                }
+                IntroAction::None => {}
+            }
         }
 
         // Drag-and-drop overlay (dead-center vertically & horizontally)
@@ -2702,8 +3263,17 @@ impl eframe::App for CronistaApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            if !self.ctrl.request_close() {
+            if self.close_to_tray
+                && self.dictation_enabled
+                && self.phase == Phase::Idle
+                && self.importing.is_none()
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else if !self.ctrl.request_close() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else {
+                self.ctrl.shutdown_dictation();
             }
         }
 
@@ -2728,7 +3298,10 @@ impl eframe::App for CronistaApp {
                 self.model_status,
                 ModelStatus::Loading | ModelStatus::Downloading { .. }
             );
-        if is_animating_fast {
+        if self.guide_open {
+            // Smooth 60 fps playback for the animated visual guide
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if is_animating_fast {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else {
             // Very gentle low-CPU tick (~12 fps) for the subtle 4.6s resting heartbeat

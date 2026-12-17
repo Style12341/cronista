@@ -1,5 +1,7 @@
 pub mod audio_sources;
 pub mod canary_pass;
+pub mod dictation;
+pub mod dictation_hud;
 pub mod ffmpeg_locator;
 pub mod final_pass;
 pub mod local_agreement;

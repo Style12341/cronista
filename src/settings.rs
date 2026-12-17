@@ -38,6 +38,86 @@ impl RecordMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationMode {
+    #[default]
+    Toggle,
+    PushToTalk,
+}
+
+impl DictationMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DictationMode::Toggle => "toggle",
+            DictationMode::PushToTalk => "push_to_talk",
+        }
+    }
+
+    pub fn from_str_opt(s: Option<&str>) -> Self {
+        match s {
+            Some("push_to_talk") | Some("ptt") => DictationMode::PushToTalk,
+            _ => DictationMode::Toggle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationHotkey {
+    #[default]
+    CtrlAltSpace,
+    CtrlShiftSpace,
+    CtrlAltD,
+    AltQ,
+    F8,
+    F9,
+}
+
+impl DictationHotkey {
+    pub const ALL: &'static [DictationHotkey] = &[
+        DictationHotkey::CtrlAltSpace,
+        DictationHotkey::CtrlShiftSpace,
+        DictationHotkey::CtrlAltD,
+        DictationHotkey::AltQ,
+        DictationHotkey::F8,
+        DictationHotkey::F9,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DictationHotkey::CtrlAltSpace => "ctrl_alt_space",
+            DictationHotkey::CtrlShiftSpace => "ctrl_shift_space",
+            DictationHotkey::CtrlAltD => "ctrl_alt_d",
+            DictationHotkey::AltQ => "alt_q",
+            DictationHotkey::F8 => "f8",
+            DictationHotkey::F9 => "f9",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            DictationHotkey::CtrlAltSpace => "Ctrl + Alt + Space",
+            DictationHotkey::CtrlShiftSpace => "Ctrl + Shift + Space",
+            DictationHotkey::CtrlAltD => "Ctrl + Alt + D",
+            DictationHotkey::AltQ => "Alt + Q",
+            DictationHotkey::F8 => "F8",
+            DictationHotkey::F9 => "F9",
+        }
+    }
+
+    pub fn from_str_opt(s: Option<&str>) -> Self {
+        match s {
+            Some("ctrl_shift_space") => DictationHotkey::CtrlShiftSpace,
+            Some("ctrl_alt_d") => DictationHotkey::CtrlAltD,
+            Some("alt_q") => DictationHotkey::AltQ,
+            Some("f8") => DictationHotkey::F8,
+            Some("f9") => DictationHotkey::F9,
+            _ => DictationHotkey::CtrlAltSpace,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSettings {
     pub microphone: Option<String>,
@@ -57,6 +137,18 @@ pub struct AppSettings {
     pub model_idle_unload_secs: u64,
     /// Open the editor to choose parts before transcribing a dropped file.
     pub pick_parts: bool,
+    /// Enable system-wide voice dictation into any focused app/terminal.
+    pub dictation_enabled: bool,
+    /// Toggle (press to start/stop) or Push-to-talk (hold key and release).
+    pub dictation_mode: DictationMode,
+    /// Global shortcut registered via Win32 RegisterHotKey.
+    pub dictation_hotkey: DictationHotkey,
+    /// Hide to the Windows system tray when closing the main window so dictation stays ready.
+    pub close_to_tray: bool,
+    /// Whether the user has already seen the animated first-run dictation walkthrough.
+    pub dictation_intro_seen: bool,
+    /// Save dictated prompts into a dedicated session entry in the History library.
+    pub dictation_save_session: bool,
 }
 
 impl Default for AppSettings {
@@ -75,6 +167,12 @@ impl Default for AppSettings {
             live_transcription: true,
             pick_parts: false,
             model_idle_unload_secs: 60,
+            dictation_enabled: true,
+            dictation_mode: DictationMode::Toggle,
+            dictation_hotkey: DictationHotkey::CtrlAltSpace,
+            close_to_tray: true,
+            dictation_intro_seen: false,
+            dictation_save_session: true,
         }
     }
 }
@@ -156,6 +254,22 @@ pub fn load_settings(path: &Path) -> AppSettings {
     }
     if let Some(secs) = raw.get("model_idle_unload_secs").and_then(|v| v.as_u64()) {
         s.model_idle_unload_secs = secs;
+    }
+    if let Some(de) = raw.get("dictation_enabled").and_then(|v| v.as_bool()) {
+        s.dictation_enabled = de;
+    }
+    s.dictation_mode =
+        DictationMode::from_str_opt(raw.get("dictation_mode").and_then(|v| v.as_str()));
+    s.dictation_hotkey =
+        DictationHotkey::from_str_opt(raw.get("dictation_hotkey").and_then(|v| v.as_str()));
+    if let Some(ct) = raw.get("close_to_tray").and_then(|v| v.as_bool()) {
+        s.close_to_tray = ct;
+    }
+    if let Some(di) = raw.get("dictation_intro_seen").and_then(|v| v.as_bool()) {
+        s.dictation_intro_seen = di;
+    }
+    if let Some(ds) = raw.get("dictation_save_session").and_then(|v| v.as_bool()) {
+        s.dictation_save_session = ds;
     }
     s
 }

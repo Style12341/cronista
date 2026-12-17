@@ -1287,3 +1287,114 @@ fn test_security_sqlite_secure_delete_zeroes_deleted_transcript() {
         "deleted transcript bytes must be zeroed out on disk by PRAGMA secure_delete = ON"
     );
 }
+
+#[test]
+fn test_security_dictation_sanitization_strips_newlines_and_control_chars() {
+    use cronista::engine::dictation::{downsample_to_16k_mono, sanitize_dictation_text};
+
+    // Never allow `\r`, `\n`, `\t`, ANSI ESC (`\x1b`), Ctrl+C (`\x03`), or Unicode line breaks
+    // to be injected into a focused terminal or shell.
+    assert_eq!(
+        sanitize_dictation_text("hola mundo\nrm -rf /\r\n\t\x03\x1b[31mtest\u{2028}ok"),
+        "hola mundo rm -rf / [31mtest ok"
+    );
+    assert_eq!(sanitize_dictation_text("   \n\r\t  "), "");
+    assert_eq!(
+        sanitize_dictation_text("  crea   un  test   unitario  "),
+        "crea un test unitario"
+    );
+
+    // Downsampling 48 kHz stereo to 16 kHz mono produces exact 1/3 frame count and preserves DC.
+    let stereo_48k: Vec<f32> = vec![0.5; 480 * 2];
+    let mono_16k = downsample_to_16k_mono(&stereo_48k, 48_000, 2);
+    assert_eq!(mono_16k.len(), 160);
+    assert!((mono_16k[0] - 0.5).abs() < 1e-5);
+}
+
+#[test]
+fn test_dictation_settings_persistence_and_hotkeys() {
+    use cronista::settings::{DictationHotkey, DictationMode};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("settings.json");
+
+    // Defaults on missing file
+    let def = load_settings(&path);
+    assert!(def.dictation_enabled);
+    assert_eq!(def.dictation_mode, DictationMode::Toggle);
+    assert_eq!(def.dictation_hotkey, DictationHotkey::CtrlAltSpace);
+    assert!(def.close_to_tray);
+    assert!(def.dictation_save_session);
+
+    // Roundtrip patch
+    let mut patch = serde_json::Map::new();
+    patch.insert("dictation_enabled".into(), serde_json::Value::Bool(false));
+    patch.insert("dictation_mode".into(), serde_json::Value::String("push_to_talk".into()));
+    patch.insert("dictation_hotkey".into(), serde_json::Value::String("f9".into()));
+    patch.insert("close_to_tray".into(), serde_json::Value::Bool(false));
+    save_settings_patch(&path, patch).unwrap();
+
+    let loaded = load_settings(&path);
+    assert!(!loaded.dictation_enabled);
+    assert_eq!(loaded.dictation_mode, DictationMode::PushToTalk);
+    assert_eq!(loaded.dictation_hotkey, DictationHotkey::F9);
+    assert!(!loaded.close_to_tray);
+
+    for &hk in DictationHotkey::ALL {
+        assert_eq!(DictationHotkey::from_str_opt(Some(hk.as_str())), hk);
+        assert!(!hk.label().is_empty());
+    }
+}
+
+#[test]
+fn test_dictation_session_history_and_fts_search() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("library.db");
+    let lib = Library::open(&db_path).unwrap();
+
+    // First prompt creates a dictation session entry
+    let folder = dir.path().join("dictation-2026-12-17");
+    let id = lib
+        .add(&NewRecording {
+            title: "Sesión de dictado 17 dic, 16:00".into(),
+            created_at: "2026-12-17T16:00:00".into(),
+            duration_seconds: 0.0,
+            size_bytes: 42,
+            folder: folder.to_string_lossy().into_owned(),
+            video_path: folder.join("transcript.txt").to_string_lossy().into_owned(),
+            transcript: "Creá tests unitarios para el módulo de pagos".into(),
+            segments: vec![TranscriptionSegment::new(
+                0.0,
+                0.0,
+                "Creá tests unitarios para el módulo de pagos",
+                None,
+            )],
+            labels: HashMap::new(),
+            kind: "dictation".into(),
+        })
+        .unwrap();
+
+    // Second prompt appends cleanly to the same session
+    let detail = lib
+        .append_dictation_segment(
+            &id,
+            TranscriptionSegment::new(15.0, 15.0, "Agregá manejo de errores en checkout", None),
+            15.0,
+            96,
+        )
+        .unwrap();
+    assert!(detail.is_dictation());
+    assert!(!detail.has_video());
+    assert_eq!(detail.segments.len(), 2);
+    assert_eq!(detail.segments[0].text, "Creá tests unitarios para el módulo de pagos");
+    assert_eq!(detail.segments[1].text, "Agregá manejo de errores en checkout");
+
+    // Both prompts must be searchable via FTS5
+    let hits_first = lib.list(Some("pagos"), 10).unwrap();
+    assert_eq!(hits_first.len(), 1);
+    assert_eq!(hits_first[0].kind, "dictation");
+
+    let hits_second = lib.list(Some("checkout"), 10).unwrap();
+    assert_eq!(hits_second.len(), 1);
+    assert_eq!(hits_second[0].id, id);
+}

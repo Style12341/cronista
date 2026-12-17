@@ -5,6 +5,7 @@
 
 use crate::downloads::{download, missing, DownloadError};
 use crate::engine::canary_pass::CanaryPass;
+use crate::engine::dictation::{DictationConfig, DictationEvent, DictationHost};
 use crate::engine::ffmpeg_locator::find_ffmpeg;
 use crate::engine::recorders::{pick_microphone, RecorderSettings, WindowsRecorder};
 use crate::engine::video_encoder::{file_probe_args, run_probe, EncoderChoice};
@@ -25,7 +26,8 @@ use crate::language::{default_labels, default_title, language_or_default};
 use crate::library::{Library, NewRecording, RecordingDetail, RecordingSummary};
 use crate::paths::{canary_model_dir, data_dir, parakeet_model_dir, recordings_dir, runtime_dir};
 use crate::settings::{
-    clean_labels, load_settings, save_settings_patch, AppSettings, RecordMode, THEMES,
+    clean_labels, load_settings, save_settings_patch, AppSettings, DictationHotkey, DictationMode,
+    RecordMode, THEMES,
 };
 use crate::subtitles::burn_subtitles;
 use chrono::{Local, NaiveDateTime};
@@ -156,6 +158,17 @@ pub enum UiEvent {
         message: String,
         recording_id: Option<String>,
     },
+    ShowMainWindow,
+    QuitRequested,
+    DictationHotkeyStatus {
+        ok: bool,
+        label: String,
+    },
+    DictationActive(bool),
+    DictationTranscribed(String),
+    DictationSessionUpdated {
+        id: String,
+    },
     CloseApproved,
 }
 
@@ -178,6 +191,7 @@ pub struct AppController {
     audio_level: Arc<AtomicU32>,
     /// H.264 encoder for subtitle copies, probed on the first burn of the app run.
     file_encoder: EncoderChoice,
+    dictation: Mutex<Option<DictationHost>>,
 }
 
 struct ControllerState {
@@ -197,6 +211,7 @@ struct ControllerState {
     importing: bool,
     downloading_canary: bool,
     downloading_parakeet: bool,
+    dictation_session: Option<(String, Instant)>,
 }
 
 impl AppController {
@@ -241,6 +256,7 @@ impl AppController {
                 importing: false,
                 downloading_canary: false,
                 downloading_parakeet: false,
+                dictation_session: None,
             })),
             canary_model: Arc::new(Mutex::new(None)),
             import_stop: Arc::new(AtomicBool::new(false)),
@@ -248,7 +264,59 @@ impl AppController {
             parakeet_download_stop: Arc::new(AtomicBool::new(false)),
             audio_level: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
             file_encoder: EncoderChoice::default(),
+            dictation: Mutex::new(None),
         });
+
+        // Start native Windows global voice dictation + system tray host.
+        {
+            let initial_lang_es = settings.language.as_deref().unwrap_or("es") == "es";
+            let init_cfg = DictationConfig {
+                enabled: settings.dictation_enabled,
+                mode: settings.dictation_mode,
+                hotkey: settings.dictation_hotkey,
+                microphone_id: settings.microphone.clone(),
+                lang_es: initial_lang_es,
+            };
+            let weak_can = Arc::downgrade(&ctrl);
+            let can_dictate = Arc::new(move || {
+                let Some(c) = weak_can.upgrade() else {
+                    return false;
+                };
+                let idle = c.state.lock().unwrap().phase == Phase::Idle;
+                idle
+            });
+            let weak_ev = Arc::downgrade(&ctrl);
+            let on_event = Arc::new(move |ev: DictationEvent| {
+                let Some(c) = weak_ev.upgrade() else {
+                    return;
+                };
+                match ev {
+                    DictationEvent::ShowMainWindow => c.emit(UiEvent::ShowMainWindow),
+                    DictationEvent::QuitApp => c.emit(UiEvent::QuitRequested),
+                    DictationEvent::HotkeyStatus { ok, label } => {
+                        c.emit(UiEvent::DictationHotkeyStatus { ok, label })
+                    }
+                    DictationEvent::ActiveChanged(active) => {
+                        c.emit(UiEvent::DictationActive(active))
+                    }
+                    DictationEvent::Transcribed(txt) => {
+                        c.record_dictation_prompt(&txt);
+                        c.emit(UiEvent::DictationTranscribed(txt));
+                    }
+                    DictationEvent::Error(msg) => c.emit(UiEvent::Error {
+                        message: msg,
+                        recording_id: None,
+                    }),
+                }
+            });
+            let host = DictationHost::start(
+                init_cfg,
+                Arc::clone(&ctrl.model_mgr),
+                can_dictate,
+                on_event,
+            );
+            *ctrl.dictation.lock().unwrap() = Some(host);
+        }
 
         // Kiri-style background idle watcher: unloads Parakeet from RAM after idle timeout!
         let weak = Arc::downgrade(&ctrl);
@@ -481,6 +549,165 @@ impl AppController {
         if !patch.is_empty() {
             let _ = save_settings_patch(&self.settings_path, patch);
         }
+        if let Some(l) = language {
+            let settings = self.load_settings();
+            self.sync_dictation_runtime(settings.microphone.as_deref(), l);
+        }
+    }
+
+    pub fn save_dictation_settings(
+        &self,
+        enabled: bool,
+        mode: DictationMode,
+        hotkey: DictationHotkey,
+        close_to_tray: bool,
+        microphone_id: Option<&str>,
+        lang: &str,
+    ) {
+        let mut patch = Map::new();
+        patch.insert("dictation_enabled".into(), Value::Bool(enabled));
+        patch.insert("dictation_mode".into(), Value::String(mode.as_str().to_string()));
+        patch.insert(
+            "dictation_hotkey".into(),
+            Value::String(hotkey.as_str().to_string()),
+        );
+        patch.insert("close_to_tray".into(), Value::Bool(close_to_tray));
+        let _ = save_settings_patch(&self.settings_path, patch);
+
+        if let Some(host) = self.dictation.lock().unwrap().as_ref() {
+            host.update_config(DictationConfig {
+                enabled,
+                mode,
+                hotkey,
+                microphone_id: microphone_id.map(|s| s.to_string()),
+                lang_es: lang == "es",
+            });
+        }
+    }
+
+    pub fn sync_dictation_runtime(&self, microphone_id: Option<&str>, lang: &str) {
+        let s = self.load_settings();
+        if let Some(host) = self.dictation.lock().unwrap().as_ref() {
+            host.update_config(DictationConfig {
+                enabled: s.dictation_enabled,
+                mode: s.dictation_mode,
+                hotkey: s.dictation_hotkey,
+                microphone_id: microphone_id.map(|v| v.to_string()),
+                lang_es: lang == "es",
+            });
+        }
+    }
+
+    pub fn mark_dictation_intro_seen(&self) {
+        let mut patch = Map::new();
+        patch.insert("dictation_intro_seen".into(), Value::Bool(true));
+        patch.insert("tour_seen".into(), Value::Bool(true));
+        let _ = save_settings_patch(&self.settings_path, patch);
+    }
+
+    pub fn save_dictation_save_session(&self, save: bool) {
+        let mut patch = Map::new();
+        patch.insert("dictation_save_session".into(), Value::Bool(save));
+        let _ = save_settings_patch(&self.settings_path, patch);
+    }
+
+    pub fn reset_dictation_session(&self) {
+        self.state.lock().unwrap().dictation_session = None;
+    }
+
+    pub fn has_active_dictation_session(&self) -> bool {
+        self.state.lock().unwrap().dictation_session.is_some()
+    }
+
+    fn record_dictation_prompt(&self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let settings = self.load_settings();
+        if !settings.dictation_save_session {
+            return;
+        }
+        let lang_es = settings.language.as_deref().unwrap_or("es") == "es";
+        let existing = self.state.lock().unwrap().dictation_session.clone();
+
+        if let Some((session_id, started_at)) = existing {
+            if let Ok(Some(rec)) = self.library.get(&session_id) {
+                let elapsed = (started_at.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                let seg = TranscriptionSegment::new(elapsed, elapsed, trimmed, None);
+                let mut new_bytes = rec.size_bytes;
+                let folder = Path::new(&rec.folder);
+                let mut all_segs = rec.segments.clone();
+                all_segs.push(seg.clone());
+                if self.is_managed_recording_folder(&rec.folder) && folder.is_dir() {
+                    let _ = write_text_files(&all_segs, folder, None);
+                    if let Ok(meta) = fs::metadata(folder.join("transcript.txt")) {
+                        new_bytes = meta.len();
+                    }
+                }
+                if self
+                    .library
+                    .append_dictation_segment(&session_id, seg, elapsed, new_bytes)
+                    .is_ok()
+                {
+                    self.emit(UiEvent::DictationSessionUpdated { id: session_id });
+                    return;
+                }
+            }
+        }
+
+        // Start a fresh dictation session folder inside Videos\Cronista
+        let now = Local::now();
+        let stamp = now.format("%Y-%m-%d_%H-%M-%S").to_string();
+        let folder = self.recordings_path.join(format!("dictation-{stamp}"));
+        if fs::create_dir_all(&folder).is_err() {
+            return;
+        }
+        let seg = TranscriptionSegment::new(0.0, 0.0, trimmed, None);
+        let segs = vec![seg];
+        let _ = write_text_files(&segs, &folder, None);
+        let size_bytes = fs::metadata(folder.join("transcript.txt"))
+            .map(|m| m.len())
+            .unwrap_or(trimmed.len() as u64);
+        let title = if lang_es {
+            format!("Dictado {}", now.format("%d/%m %H:%M"))
+        } else {
+            format!("Dictation {}", now.format("%b %d, %H:%M"))
+        };
+        let new_rec = NewRecording {
+            title,
+            created_at: now.format("%Y-%m-%dT%H:%M:%S").to_string(),
+            duration_seconds: 0.0,
+            size_bytes,
+            folder: folder.to_string_lossy().into_owned(),
+            video_path: String::new(),
+            transcript: trimmed.to_string(),
+            segments: segs,
+            labels: HashMap::new(),
+            kind: "dictation".to_string(),
+        };
+        if let Ok(id) = self.library.add(&new_rec) {
+            self.state.lock().unwrap().dictation_session = Some((id.clone(), Instant::now()));
+            self.emit(UiEvent::DictationSessionUpdated { id });
+        }
+    }
+
+    pub fn set_dictation_floating_pill(&self, pinned: bool) {
+        if let Some(host) = self.dictation.lock().unwrap().as_ref() {
+            host.set_pinned_hud(pinned);
+        }
+    }
+
+    pub fn shutdown_dictation(&self) {
+        if let Some(host) = self.dictation.lock().unwrap().take() {
+            host.shutdown();
+        }
+    }
+
+    pub fn copy_plain_text(&self, text: &str) -> Result<(), String> {
+        let mut cb = arboard::Clipboard::new().map_err(|e| format!("Clipboard failed: {e}"))?;
+        cb.set_text(text.to_string())
+            .map_err(|e| format!("Clipboard write failed: {e}"))
     }
 
     pub fn microphones(&self) -> (Vec<AudioDevice>, Option<String>) {
@@ -1622,6 +1849,10 @@ impl AppController {
             }
         }
         self.library.delete(id)?;
+        let mut st = self.state.lock().unwrap();
+        if st.dictation_session.as_ref().is_some_and(|(sid, _)| sid == id) {
+            st.dictation_session = None;
+        }
         Ok(())
     }
 

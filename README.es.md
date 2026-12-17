@@ -19,7 +19,7 @@ Cronista graba tu pantalla principal, tu micrófono y el sonido de tu computador
 
 ## Instalación
 
-Descarga **Cronista-Setup-1.2.2.exe** (o el zip portátil) desde la [página de versiones](https://github.com/ignaciochiappero/cronista/releases/latest) y ejecútalo. Se instala solo para tu usuario, sin permisos de administrador, y agrega un acceso en el menú Inicio.
+Descarga **Cronista-Setup-1.3.0.exe** (o el zip portátil) desde la [página de versiones](https://github.com/ignaciochiappero/cronista/releases/latest) y ejecútalo. Se instala solo para tu usuario, sin permisos de administrador, y agrega un acceso en el menú Inicio.
 
 Desde **v1.0.0**, Cronista es una **app nativa en Rust** (`egui`/`eframe`, ejecutable único de ~12 MB, ~150 MB en reposo, sin WebView2/Chromium), con soporte de grabación de **Pantalla + Audio** y **Solo audio**. Al abrirla por primera vez, un botón de 1 clic descarga el modelo de voz (Parakeet TDT 0.6B v3 int8) y ONNX Runtime en `%LOCALAPPDATA%\Cronista` (pineados y verificados con SHA-256); FFmpeg se detecta automáticamente desde el `PATH` (`winget install ffmpeg`).
 

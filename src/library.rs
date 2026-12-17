@@ -42,7 +42,7 @@ CREATE TRIGGER IF NOT EXISTS recordings_au AFTER UPDATE ON recordings BEGIN
 END;
 "#;
 
-pub const KINDS: &[&str] = &["recording", "audio_recording", "audio", "video"];
+pub const KINDS: &[&str] = &["recording", "audio_recording", "audio", "video", "dictation"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordingSummary {
@@ -79,9 +79,13 @@ impl RecordingDetail {
         matches!(self.kind.as_str(), "audio" | "video")
     }
 
+    pub fn is_dictation(&self) -> bool {
+        self.kind == "dictation"
+    }
+
     /// Whether this entry has video frames that can receive burned-in subtitles.
     pub fn has_video(&self) -> bool {
-        !matches!(self.kind.as_str(), "audio" | "audio_recording")
+        !matches!(self.kind.as_str(), "audio" | "audio_recording" | "dictation")
     }
 }
 
@@ -326,6 +330,38 @@ impl Library {
         )
         .map_err(|e| format!("replace transcript failed: {e}"))?;
         Ok(())
+    }
+
+    /// Appends a new dictated prompt segment to an existing `kind = "dictation"` session
+    /// and updates its searchable transcript, duration, and byte size.
+    pub fn append_dictation_segment(
+        &self,
+        id: &str,
+        segment: TranscriptionSegment,
+        duration_seconds: f64,
+        size_bytes: u64,
+    ) -> Result<RecordingDetail, String> {
+        let mut rec = self
+            .get(id)?
+            .ok_or_else(|| "Dictation session not found.".to_string())?;
+        rec.segments.push(segment);
+        let transcript = rec
+            .segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let segments_json = serde_json::to_string(&rec.segments).unwrap_or_else(|_| "[]".into());
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE recordings SET transcript = ?1, segments_json = ?2, duration_seconds = ?3, size_bytes = ?4 WHERE id = ?5",
+            params![transcript, segments_json, duration_seconds, size_bytes as i64, id],
+        )
+        .map_err(|e| format!("append dictation failed: {e}"))?;
+        rec.transcript = transcript;
+        rec.duration_seconds = duration_seconds;
+        rec.size_bytes = size_bytes;
+        Ok(rec)
     }
 
     pub fn rename(&self, id: &str, title: &str) -> Result<(), String> {

@@ -114,6 +114,35 @@ fn skipping_everything_leaves_nothing_to_transcribe() {
     assert!(approx(t.kept_seconds(), 0.0));
 }
 
+#[test]
+fn range_skip_keep_only_and_cut_dragging_work_with_single_undo() {
+    let mut t = Timeline::new(60.0);
+
+    // Drag-skipping [10, 25] splits at both ends and skips in ONE undoable step
+    assert!(t.set_range_keep(25.0, 10.0, false));
+    assert_eq!(t.kept_ranges(), vec![(0.0, 10.0), (25.0, 60.0)]);
+    assert!(t.undo());
+    assert!(t.keeps_everything());
+    assert!(t.redo());
+    assert_eq!(t.kept_ranges(), vec![(0.0, 10.0), (25.0, 60.0)]);
+
+    // Dragging the cut at 25.0 right to 30.0 trims cleanly
+    t.begin_drag_checkpoint();
+    assert!(t.move_cut(2, 30.0, false));
+    t.finish_drag_checkpoint();
+    assert_eq!(t.kept_ranges(), vec![(0.0, 10.0), (30.0, 60.0)]);
+
+    // Keep-only [12, 40] isolates that interval in one undoable step
+    assert!(t.keep_only_range(12.0, 40.0));
+    assert_eq!(t.kept_ranges(), vec![(12.0, 40.0)]);
+
+    // Toggle and keep_all
+    assert!(t.toggle_keep(1));
+    assert!(t.kept_ranges().is_empty());
+    assert!(t.keep_all());
+    assert!(t.keeps_everything());
+}
+
 // ── Silencing skipped audio ─────────────────────────────────────────────────────────────────
 
 fn write_f32(path: &Path, samples: &[f32]) {

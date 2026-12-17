@@ -1,4 +1,5 @@
 pub mod app;
+pub mod dictation_intro;
 pub mod editor;
 pub mod i18n;
 pub mod icons;

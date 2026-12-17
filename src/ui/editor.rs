@@ -32,9 +32,11 @@ const FRAME_W: u32 = 640;
 const FRAME_H: u32 = 360;
 /// The most zoomed-in view shows this many seconds.
 const MIN_SPAN: f64 = 2.0;
-const RULER_H: f32 = 22.0;
+const RULER_H: f32 = 30.0;
 const STRIP_H: f32 = 54.0;
-const WAVE_H: f32 = 86.0;
+const WAVE_H: f32 = 90.0;
+/// Hit radius in points for grabbing a cut line to trim left/right.
+const CUT_HIT_PX: f32 = 7.0;
 /// Narrowest the footer hint may get beside the buttons (about two lines) before it moves below
 /// them.
 const MIN_HINT_W: f32 = 300.0;
@@ -70,9 +72,16 @@ pub enum EditorAction {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Brush {
-    Keep,
-    Skip,
+enum DragMode {
+    None,
+    /// Dragging the top ruler or playhead handle to scrub.
+    Scrub,
+    /// Pressed on the Filmora-style playhead scissors cap: click cuts, drag scrubs.
+    PlayheadCap { start_x: f32 },
+    /// Dragging an existing cut boundary left/right to trim.
+    MoveCut(usize),
+    /// Dragging across the waveform/track body to select a time range.
+    SelectRange { anchor_x: f32, anchor_t: f64, active: bool },
 }
 
 struct Media {
@@ -114,7 +123,9 @@ pub struct Editor {
     timeline: Timeline,
 
     selected: Option<usize>,
-    brush: Option<Brush>,
+    /// Active dragged range `[t0, t1]` on the timeline (unordered until normalized).
+    range: Option<(f64, f64)>,
+    drag: DragMode,
     playhead: f64,
     view: (f64, f64),
     scrubbing_resume: bool,
@@ -169,7 +180,8 @@ impl Editor {
             loudest: 0.05,
             timeline: Timeline::new(0.0),
             selected: None,
-            brush: None,
+            range: None,
+            drag: DragMode::None,
             playhead: 0.0,
             view: (0.0, 0.0),
             scrubbing_resume: false,
@@ -301,15 +313,66 @@ impl Editor {
         self.view = (start, start + span);
     }
 
+    fn normalized_range(&self) -> Option<(f64, f64)> {
+        let (a, b) = self.range?;
+        let lo = a.min(b).clamp(0.0, self.duration);
+        let hi = a.max(b).clamp(0.0, self.duration);
+        if hi - lo >= crate::timeline::MIN_SECTION {
+            Some((lo, hi))
+        } else {
+            None
+        }
+    }
+
     fn split(&mut self) {
+        self.range = None;
         if self.timeline.split_at(self.playhead) {
             self.selected = Some(self.timeline.section_at(self.playhead));
         }
     }
 
+    fn apply_range_keep(&mut self, keep: bool) {
+        if let Some((a, b)) = self.normalized_range() {
+            if self.timeline.set_range_keep(a, b, keep) {
+                self.clamp_selection();
+                self.selected = Some(self.timeline.section_at((a + b) * 0.5));
+            }
+            self.range = None;
+        }
+    }
+
+    fn apply_keep_only_range(&mut self) {
+        if let Some((a, b)) = self.normalized_range() {
+            if self.timeline.keep_only_range(a, b) {
+                self.clamp_selection();
+                self.selected = Some(self.timeline.section_at((a + b) * 0.5));
+            }
+            self.range = None;
+        }
+    }
+
+    fn active_section_index(&self) -> usize {
+        self.selected
+            .filter(|&i| i < self.timeline.sections().len())
+            .unwrap_or_else(|| self.timeline.section_at(self.playhead))
+    }
+
     fn paint(&mut self, keep: bool) {
-        let index = self.selected.unwrap_or_else(|| self.timeline.section_at(self.playhead));
+        if self.normalized_range().is_some() {
+            self.apply_range_keep(keep);
+            return;
+        }
+        let index = self.active_section_index();
         self.timeline.set_keep(index, keep);
+    }
+
+    fn zoom_by(&mut self, factor: f64) {
+        let (v0, v1) = self.view;
+        let cur_span = (v1 - v0).max(1e-6);
+        let new_span = (cur_span / factor).clamp(MIN_SPAN.min(self.duration), self.duration.max(0.1));
+        let anchor = self.playhead.clamp(v0, v1);
+        let frac = (anchor - v0) / cur_span;
+        self.set_view(anchor - frac * new_span, new_span);
     }
 
     fn clamp_selection(&mut self) {
@@ -322,11 +385,11 @@ impl Editor {
         if ui.ctx().egui_wants_keyboard_input() {
             return;
         }
-        let (space, s, del, undo, redo, left, right, home, end, esc, shift) = ui.input(|i| {
+        let (space, cut, del, undo, redo, left, right, home, end, esc, shift) = ui.input(|i| {
             let cmd = i.modifiers.command;
             (
                 i.key_pressed(Key::Space),
-                i.key_pressed(Key::S) && !cmd,
+                (i.key_pressed(Key::S) && !cmd) || (cmd && i.key_pressed(Key::B)),
                 i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
                 cmd && i.key_pressed(Key::Z) && !i.modifiers.shift,
                 cmd && (i.key_pressed(Key::Y) || (i.key_pressed(Key::Z) && i.modifiers.shift)),
@@ -341,16 +404,18 @@ impl Editor {
         if space {
             self.toggle_play();
         }
-        if s {
+        if cut {
             self.split();
         }
         if del {
             self.paint(false);
         }
         if undo && self.timeline.undo() {
+            self.range = None;
             self.clamp_selection();
         }
         if redo && self.timeline.redo() {
+            self.range = None;
             self.clamp_selection();
         }
         let step = if shift { 5.0 } else { 1.0 };
@@ -367,7 +432,7 @@ impl Editor {
             self.seek(self.duration);
         }
         if esc {
-            self.brush = None;
+            self.range = None;
         }
     }
 
@@ -423,7 +488,7 @@ impl Editor {
                 }
                 self.draw_tools(ui, p, s);
                 ui.add_space(10.0);
-                self.draw_timeline(ui, p);
+                self.draw_timeline(ui, p, s);
                 // After the timeline, so a key pressed with a click acts on the new playhead.
                 self.handle_keys(ui);
                 ui.add_space(12.0);
@@ -459,45 +524,115 @@ impl Editor {
     fn draw_tools(&mut self, ui: &mut Ui, p: &ThemePalette, s: &Strings) {
         control_row(ui, |ui| {
             let playing = self.is_playing();
-            let clock = format!("{} / {}", clock(self.playhead), clock(self.duration));
-            if tool_button(ui, if playing { Icon::Pause } else { Icon::Play }, &clock, playing, true, p)
-                .on_hover_text("Space")
-                .clicked()
+            let clock_txt = format!("{} / {}", clock(self.playhead), clock(self.duration));
+            if tool_button(
+                ui,
+                if playing { Icon::Pause } else { Icon::Play },
+                &clock_txt,
+                playing,
+                true,
+                p,
+            )
+            .on_hover_text("Space")
+            .clicked()
             {
                 self.toggle_play();
             }
-            ui.add_space(10.0);
-            if tool_button(ui, Icon::Scissors, s.split, false, true, p).on_hover_text("S").clicked() {
+            ui.add_space(8.0);
+            if tool_button(ui, Icon::Scissors, s.split, false, true, p)
+                .on_hover_text("S / Ctrl+B")
+                .clicked()
+            {
                 self.split();
             }
-            for (brush, icon, label) in [(Brush::Keep, Icon::Check, s.keep), (Brush::Skip, Icon::Skip, s.skip_part)] {
-                let on = self.brush == Some(brush);
-                if tool_button(ui, icon, label, on, true, p).clicked() {
-                    self.brush = if on { None } else { Some(brush) };
-                    // The selected part takes the paint right away, like a click with the brush.
-                    if !on {
-                        if let Some(i) = self.selected {
-                            self.timeline.set_keep(i, brush == Brush::Keep);
-                        }
+
+            if self.normalized_range().is_some() {
+                // Range-selected contextual actions (1-click skip / keep-only / keep)
+                if tool_button(ui, Icon::Skip, s.skip_range, true, true, p)
+                    .on_hover_text("Supr / Del")
+                    .clicked()
+                {
+                    self.apply_range_keep(false);
+                }
+                if tool_button(ui, Icon::Check, s.only_range, false, true, p).clicked() {
+                    self.apply_keep_only_range();
+                }
+                if tool_button(ui, Icon::Check, s.keep_range, false, true, p).clicked() {
+                    self.apply_range_keep(true);
+                }
+                if compact_tool_button(ui, "×", true, p)
+                    .on_hover_text("Esc")
+                    .clicked()
+                {
+                    self.range = None;
+                }
+            } else {
+                // Single-clip immediate toggle (no confusing sticky brush mode)
+                let idx = self.active_section_index();
+                let is_kept = self.timeline.sections().get(idx).map(|sec| sec.keep).unwrap_or(true);
+                if is_kept {
+                    if tool_button(ui, Icon::Skip, s.skip_part, false, true, p)
+                        .on_hover_text("Supr / Del")
+                        .clicked()
+                    {
+                        self.timeline.set_keep(idx, false);
                     }
+                } else if tool_button(ui, Icon::Check, s.keep, true, true, p).clicked() {
+                    self.timeline.set_keep(idx, true);
+                }
+                if !self.timeline.keeps_everything()
+                    && tool_button(ui, Icon::Retry, s.keep_all, false, true, p).clicked()
+                {
+                    self.timeline.keep_all();
+                    self.clamp_selection();
                 }
             }
-            ui.add_space(10.0);
+
+            ui.add_space(8.0);
             let (can_undo, can_redo) = (self.timeline.can_undo(), self.timeline.can_redo());
-            if tool_button(ui, Icon::Undo, s.undo, false, can_undo, p).on_hover_text("Ctrl+Z").clicked()
+            if tool_button(ui, Icon::Undo, s.undo, false, can_undo, p)
+                .on_hover_text("Ctrl+Z")
+                .clicked()
                 && self.timeline.undo()
             {
+                self.range = None;
                 self.clamp_selection();
             }
-            if tool_button(ui, Icon::Redo, s.redo, false, can_redo, p).on_hover_text("Ctrl+Y").clicked()
+            if tool_button(ui, Icon::Redo, s.redo, false, can_redo, p)
+                .on_hover_text("Ctrl+Y")
+                .clicked()
                 && self.timeline.redo()
             {
+                self.range = None;
                 self.clamp_selection();
+            }
+
+            // Compact zoom controls (works alongside Ctrl + scroll)
+            if self.duration > MIN_SPAN {
+                ui.add_space(8.0);
+                let span = self.view.1 - self.view.0;
+                let zoomed_in = span < self.duration - 0.05;
+                let can_zoom_in = span > MIN_SPAN + 0.05;
+                if compact_tool_button(ui, "−", zoomed_in, p)
+                    .on_hover_text("Zoom -")
+                    .clicked()
+                {
+                    self.zoom_by(0.6);
+                }
+                if compact_tool_button(ui, "+", can_zoom_in, p)
+                    .on_hover_text("Zoom +")
+                    .clicked()
+                {
+                    self.zoom_by(1.65);
+                }
+                if zoomed_in && compact_tool_button(ui, "100%", true, p).clicked() {
+                    self.view = (0.0, self.duration.max(0.1));
+                }
             }
         });
     }
 
-    fn draw_timeline(&mut self, ui: &mut Ui, p: &ThemePalette) {
+    fn draw_timeline(&mut self, ui: &mut Ui, p: &ThemePalette, s: &Strings) {
         let strip_h = if self.has_video { STRIP_H } else { 0.0 };
         let size = vec2(ui.available_width(), RULER_H + strip_h + WAVE_H);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
@@ -508,76 +643,271 @@ impl Editor {
         let x_of = |t: f64| rect.left() + ((t - v0) / span) as f32 * rect.width();
         let t_of = |x: f32| v0 + ((x - rect.left()) / rect.width()) as f64 * span;
 
-        self.timeline_input(ui, &resp, rect, t_of);
+        let playhead_x = x_of(self.playhead);
+        let cap_rect = Rect::from_center_size(
+            pos2(playhead_x.clamp(rect.left() + 12.0, rect.right() - 12.0), rect.top() + 11.0),
+            vec2(24.0, 20.0),
+        );
+
+        let hovered_cut = self.timeline_input(ui, &resp, rect, body, cap_rect, x_of, t_of);
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(body, CornerRadius::same(BODY_RADIUS), p.bg);
         self.paint_ruler(&painter, rect, p, x_of);
         if self.has_video {
-            self.paint_thumbs(&painter, Rect::from_min_size(body.min, vec2(rect.width(), strip_h)), p, t_of);
-        }
-        self.paint_wave(&painter, wave, p, t_of);
-        self.paint_sections(&painter, body, p, x_of);
-
-        // Hover guide and playhead.
-        if let Some(pos) = resp.hover_pos() {
-            painter.line_segment(
-                [pos2(pos.x, body.top()), pos2(pos.x, body.bottom())],
-                Stroke::new(1.0_f32, p.text3.gamma_multiply(0.6)),
+            self.paint_thumbs(
+                &painter,
+                Rect::from_min_size(body.min, vec2(rect.width(), strip_h)),
+                p,
+                t_of,
             );
         }
+        self.paint_wave(&painter, wave, p, t_of);
+        self.paint_sections(&painter, body, p, s, x_of, hovered_cut);
+        self.paint_range(&painter, body, p, x_of);
+
+        // Subtle hover guide line (not shown while hovering the scissors button)
+        let hovering_cap = resp.hover_pos().is_some_and(|pos| cap_rect.contains(pos));
+        if let Some(pos) = resp.hover_pos() {
+            if !hovering_cap && hovered_cut.is_none() {
+                painter.line_segment(
+                    [pos2(pos.x, body.top()), pos2(pos.x, body.bottom())],
+                    Stroke::new(1.0_f32, p.text3.gamma_multiply(0.45)),
+                );
+            }
+        }
+
+        // Filmora-style red playhead with clickable Scissors cap right on the handle
         let x = x_of(self.playhead);
-        painter.line_segment([pos2(x, rect.top() + 6.0), pos2(x, body.bottom())], Stroke::new(2.0_f32, p.rec));
-        painter.add(Shape::convex_polygon(
-            vec![pos2(x - 6.0, rect.top() + 4.0), pos2(x + 6.0, rect.top() + 4.0), pos2(x, rect.top() + 12.0)],
-            p.rec,
-            Stroke::NONE,
-        ));
-        painter.rect_stroke(body, CornerRadius::same(BODY_RADIUS), Stroke::new(1.0_f32, p.border), egui::StrokeKind::Inside);
+        if x >= rect.left() - 1.0 && x <= rect.right() + 1.0 {
+            let cap = Rect::from_center_size(
+                pos2(x.clamp(rect.left() + 12.0, rect.right() - 12.0), rect.top() + 11.0),
+                vec2(24.0, 20.0),
+            );
+            painter.line_segment(
+                [pos2(x, cap.bottom()), pos2(x, body.bottom())],
+                Stroke::new(2.0_f32, p.rec),
+            );
+            // Small downward pointer triangle beneath the cap
+            painter.add(Shape::convex_polygon(
+                vec![
+                    pos2(x - 4.5, cap.bottom() - 1.0),
+                    pos2(x + 4.5, cap.bottom() - 1.0),
+                    pos2(x, cap.bottom() + 5.0),
+                ],
+                p.rec,
+                Stroke::NONE,
+            ));
+            let cap_fill = if hovering_cap { p.accent } else { p.rec };
+            painter.rect_filled(cap, CornerRadius::same(6), cap_fill);
+            paint_icon(
+                &painter,
+                Rect::from_center_size(cap.center(), vec2(12.0, 12.0)),
+                Icon::Scissors,
+                Color32::WHITE,
+            );
+            if hovering_cap {
+                resp.clone().on_hover_text(s.playhead_cut_tip);
+            }
+        }
+
+        painter.rect_stroke(
+            body,
+            CornerRadius::same(BODY_RADIUS),
+            Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
     }
 
-    fn timeline_input(&mut self, ui: &Ui, resp: &Response, rect: Rect, t_of: impl Fn(f32) -> f64) {
-        if let Some(pos) = resp.interact_pointer_pos() {
-            let t = t_of(pos.x).clamp(0.0, self.duration);
-            if resp.drag_started() || resp.clicked() {
-                self.scrubbing_resume = self.is_playing();
-                self.pause();
+    fn hit_test_cut(&self, pos: egui::Pos2, body: Rect, x_of: &impl Fn(f64) -> f32) -> Option<usize> {
+        if !body.contains(pos) {
+            return None;
+        }
+        let sections = self.timeline.sections();
+        let mut best: Option<(usize, f32)> = None;
+        for (i, sec) in sections.iter().enumerate().skip(1) {
+            let cx = x_of(sec.start);
+            let dist = (pos.x - cx).abs();
+            if dist <= CUT_HIT_PX && best.map(|(_, d)| dist < d).unwrap_or(true) {
+                best = Some((i, dist));
             }
-            if resp.is_pointer_button_down_on() || resp.clicked() {
-                self.playhead = t;
-                let index = self.timeline.section_at(t);
-                match self.brush {
-                    Some(brush) => {
-                        self.timeline.set_keep(index, brush == Brush::Keep);
+        }
+        best.map(|(i, _)| i)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn timeline_input(
+        &mut self,
+        ui: &Ui,
+        resp: &Response,
+        rect: Rect,
+        body: Rect,
+        cap_rect: Rect,
+        x_of: impl Fn(f64) -> f32,
+        t_of: impl Fn(f32) -> f64,
+    ) -> Option<usize> {
+        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let primary_released = ui.input(|i| i.pointer.primary_released());
+
+        // Start a gesture on pointer-down inside the timeline
+        if primary_pressed {
+            if let Some(pos) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) {
+                if rect.contains(pos) {
+                    let t = t_of(pos.x).clamp(0.0, self.duration);
+                    if cap_rect.expand(2.0).contains(pos) {
+                        self.drag = DragMode::PlayheadCap { start_x: pos.x };
+                    } else if pos.y < body.top() {
+                        // Top ruler: pure playhead scrub
+                        self.scrubbing_resume = self.is_playing();
+                        self.pause();
+                        self.playhead = t;
+                        self.drag = DragMode::Scrub;
+                    } else if let Some(cut_idx) = self.hit_test_cut(pos, body, &x_of) {
+                        // Grabbed a cut handle: trim cut boundary
+                        self.range = None;
+                        self.timeline.begin_drag_checkpoint();
+                        self.drag = DragMode::MoveCut(cut_idx);
+                    } else {
+                        // Inside waveform/track body: click selects clip, drag selects range
+                        self.drag = DragMode::SelectRange {
+                            anchor_x: pos.x,
+                            anchor_t: t,
+                            active: false,
+                        };
                     }
-                    None => self.selected = Some(index),
-                }
-            }
-            if (resp.drag_stopped() || resp.clicked()) && self.scrubbing_resume {
-                self.scrubbing_resume = false;
-                self.play();
-            }
-        }
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(if self.brush.is_some() { CursorIcon::Cell } else { CursorIcon::Text });
-            let (zoom, scroll, pointer) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.pointer.hover_pos()));
-            let (v0, v1) = self.view;
-            if zoom != 1.0 {
-                let at = pointer.map(|p| t_of(p.x)).unwrap_or(self.playhead);
-                let span = (v1 - v0) / zoom as f64;
-                let span = span.clamp(MIN_SPAN.min(self.duration), self.duration.max(0.1));
-                let frac = (at - v0) / (v1 - v0).max(1e-6);
-                self.set_view(at - frac * span, span);
-            } else if v1 - v0 < self.duration - 1e-6 {
-                let delta = if scroll.x.abs() > scroll.y.abs() { scroll.x } else { scroll.y };
-                if delta != 0.0 {
-                    let shift = -(delta / rect.width()) as f64 * (v1 - v0);
-                    self.set_view(v0 + shift, v1 - v0);
-                    // The timeline used the wheel; the page must not scroll too.
-                    ui.ctx().input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
                 }
             }
         }
+
+        // Update active gesture while pointer is held
+        if primary_down {
+            if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
+                let t = t_of(pos.x).clamp(0.0, self.duration);
+                match self.drag {
+                    DragMode::None => {}
+                    DragMode::PlayheadCap { start_x } => {
+                        if (pos.x - start_x).abs() > 4.0 {
+                            self.scrubbing_resume = self.is_playing();
+                            self.pause();
+                            self.playhead = t;
+                            self.drag = DragMode::Scrub;
+                        }
+                    }
+                    DragMode::Scrub => {
+                        self.playhead = t;
+                    }
+                    DragMode::MoveCut(cut_idx) => {
+                        self.timeline.move_cut(cut_idx, t, false);
+                        self.playhead = t;
+                    }
+                    DragMode::SelectRange { anchor_x, anchor_t, active } => {
+                        if active || (pos.x - anchor_x).abs() >= 6.0 {
+                            self.drag = DragMode::SelectRange {
+                                anchor_x,
+                                anchor_t,
+                                active: true,
+                            };
+                            self.range = Some((anchor_t, t));
+                            self.selected = None;
+                            self.playhead = t;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Finalize gesture on release
+        if primary_released && self.drag != DragMode::None {
+            let finished = std::mem::replace(&mut self.drag, DragMode::None);
+            match finished {
+                DragMode::None => {}
+                DragMode::PlayheadCap { .. } => {
+                    // Clean click without drag on the Filmora scissors cap -> split right at playhead!
+                    self.split();
+                }
+                DragMode::Scrub => {
+                    if self.scrubbing_resume {
+                        self.scrubbing_resume = false;
+                        self.play();
+                    }
+                }
+                DragMode::MoveCut(_) => {
+                    self.timeline.finish_drag_checkpoint();
+                }
+                DragMode::SelectRange { anchor_t, active, .. } => {
+                    if active {
+                        // Keep the selected range if wide enough, otherwise treat as simple click
+                        if self.normalized_range().is_none() {
+                            self.range = None;
+                            self.playhead = anchor_t;
+                            self.selected = Some(self.timeline.section_at(anchor_t));
+                        }
+                    } else {
+                        // Simple click on track body -> clear range, move playhead, select clip
+                        self.range = None;
+                        self.playhead = anchor_t;
+                        self.selected = Some(self.timeline.section_at(anchor_t));
+                    }
+                }
+            }
+        }
+
+        // Double-click on a clip toggles Keep / Skip instantly!
+        if resp.double_clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                if body.contains(pos) && self.hit_test_cut(pos, body, &x_of).is_none() {
+                    let t = t_of(pos.x).clamp(0.0, self.duration);
+                    let idx = self.timeline.section_at(t);
+                    self.range = None;
+                    self.selected = Some(idx);
+                    self.timeline.toggle_keep(idx);
+                }
+            }
+        }
+
+        // Cursor feedback + Ctrl-wheel zoom / pan
+        let hovered_cut = match self.drag {
+            DragMode::MoveCut(i) => Some(i),
+            _ => resp.hover_pos().and_then(|pos| self.hit_test_cut(pos, body, &x_of)),
+        };
+
+        if resp.hovered() || self.drag != DragMode::None {
+            let cursor = if matches!(self.drag, DragMode::MoveCut(_)) || hovered_cut.is_some() {
+                CursorIcon::ResizeHorizontal
+            } else if resp.hover_pos().is_some_and(|pos| cap_rect.expand(2.0).contains(pos)) {
+                CursorIcon::PointingHand
+            } else if resp.hover_pos().is_some_and(|pos| pos.y < body.top())
+                || matches!(self.drag, DragMode::Scrub)
+            {
+                CursorIcon::Grab
+            } else {
+                CursorIcon::Text
+            };
+            ui.ctx().set_cursor_icon(cursor);
+
+            if resp.hovered() {
+                let (zoom, scroll, pointer) =
+                    ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.pointer.hover_pos()));
+                let (v0, v1) = self.view;
+                if zoom != 1.0 {
+                    let at = pointer.map(|p| t_of(p.x)).unwrap_or(self.playhead);
+                    let span = (v1 - v0) / zoom as f64;
+                    let span = span.clamp(MIN_SPAN.min(self.duration), self.duration.max(0.1));
+                    let frac = (at - v0) / (v1 - v0).max(1e-6);
+                    self.set_view(at - frac * span, span);
+                } else if v1 - v0 < self.duration - 1e-6 {
+                    let delta = if scroll.x.abs() > scroll.y.abs() { scroll.x } else { scroll.y };
+                    if delta != 0.0 {
+                        let shift = -(delta / rect.width()) as f64 * (v1 - v0);
+                        self.set_view(v0 + shift, v1 - v0);
+                        ui.ctx().input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+                    }
+                }
+            }
+        }
+
+        hovered_cut
     }
 
     fn paint_ruler(&self, painter: &Painter, rect: Rect, p: &ThemePalette, x_of: impl Fn(f64) -> f32) {
@@ -663,7 +993,15 @@ impl Editor {
         }
     }
 
-    fn paint_sections(&self, painter: &Painter, body: Rect, p: &ThemePalette, x_of: impl Fn(f64) -> f32) {
+    fn paint_sections(
+        &self,
+        painter: &Painter,
+        body: Rect,
+        p: &ThemePalette,
+        s: &Strings,
+        x_of: impl Fn(f64) -> f32,
+        hovered_cut: Option<usize>,
+    ) {
         let sections = self.timeline.sections();
         for (i, sec) in sections.iter().enumerate() {
             let (x0, x1) = (x_of(sec.start).max(body.left()), x_of(sec.end).min(body.right()));
@@ -673,9 +1011,8 @@ impl Editor {
             let r = Rect::from_min_max(pos2(x0, body.top()), pos2(x1, body.bottom()));
             if !sec.keep {
                 // Skipped: dimmed and hatched, so it reads as "left out" at a glance.
-                let dim = Color32::from_black_alpha(if p.is_dark { 150 } else { 90 });
+                let dim = Color32::from_black_alpha(if p.is_dark { 155 } else { 95 });
                 painter.rect_filled(r, body_corners(r, body, BODY_RADIUS, true, true), dim);
-                // Kept 3 px inside the body's rounded corners.
                 let (at_left, at_right) = (r.left() <= body.left() + 0.5, r.right() >= body.right() - 0.5);
                 let inset = |on: bool| if on { 3.0 } else { 0.0 };
                 let clip = Rect::from_min_max(
@@ -690,11 +1027,46 @@ impl Editor {
                     hx += 9.0;
                 }
             }
+
+            // Crisp top-left clip state badge when the section is wide enough
+            if sections.len() > 1 || !sec.keep {
+                let label = if sec.keep { s.clip_keep_badge } else { s.clip_skip_badge };
+                let min_w = if sec.keep { 76.0 } else { 66.0 };
+                if r.width() >= min_w {
+                    let pill_w = (label.len() as f32 * 6.2 + 14.0).min(r.width() - 12.0);
+                    let pill = Rect::from_min_size(pos2(r.left() + 6.0, r.top() + 6.0), vec2(pill_w, 18.0));
+                    let (bg, fg) = if sec.keep {
+                        (
+                            Color32::from_rgba_unmultiplied(16, 18, 24, 215),
+                            p.ok,
+                        )
+                    } else {
+                        (
+                            Color32::from_rgba_unmultiplied(16, 18, 24, 225),
+                            p.text3,
+                        )
+                    };
+                    painter.rect_filled(pill, CornerRadius::same(5), bg);
+                    painter.text(
+                        pill.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        semibold(10.0),
+                        fg,
+                    );
+                }
+            }
+
             if i > 0 {
                 let x = x_of(sec.start);
                 if x >= body.left() && x <= body.right() {
-                    painter.line_segment([pos2(x, body.top()), pos2(x, body.bottom())], Stroke::new(2.0_f32, p.text));
-                    painter.circle_filled(pos2(x, body.top() + 1.0), 3.5, p.text);
+                    let hot = hovered_cut == Some(i);
+                    let col = if hot { p.accent } else { p.text };
+                    let w = if hot { 3.0 } else { 2.0 };
+                    painter.line_segment([pos2(x, body.top()), pos2(x, body.bottom())], Stroke::new(w, col));
+                    // Tactile Filmora-style trim grip handle at mid-height
+                    let grip = Rect::from_center_size(pos2(x, body.center().y), vec2(if hot { 8.0 } else { 6.0 }, 24.0));
+                    painter.rect_filled(grip, CornerRadius::same(3), col);
                 }
             }
             if self.selected == Some(i) {
@@ -706,6 +1078,35 @@ impl Editor {
                 painter.rect_stroke(outline, corners, Stroke::new(2.0_f32, p.accent), egui::StrokeKind::Inside);
             }
         }
+    }
+
+    fn paint_range(&self, painter: &Painter, body: Rect, p: &ThemePalette, x_of: impl Fn(f64) -> f32) {
+        let Some((a, b)) = self.normalized_range() else {
+            return;
+        };
+        let x0 = x_of(a).max(body.left());
+        let x1 = x_of(b).min(body.right());
+        if x1 <= x0 {
+            return;
+        }
+        let sel = Rect::from_min_max(pos2(x0, body.top()), pos2(x1, body.bottom()));
+        let tint = Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 52);
+        painter.rect_filled(sel, body_corners(sel, body, BODY_RADIUS, true, true), tint);
+        painter.line_segment([pos2(x0, body.top()), pos2(x0, body.bottom())], Stroke::new(2.0, p.accent));
+        painter.line_segment([pos2(x1, body.top()), pos2(x1, body.bottom())], Stroke::new(2.0, p.accent));
+
+        // Floating duration badge at bottom-center of the dragged range
+        let label = format!("{} → {}  ({})", clock(a), clock(b), clock(b - a));
+        let galley = painter.layout_no_wrap(label, FontId::monospace(10.5), Color32::WHITE);
+        let pill_w = galley.size().x + 14.0;
+        let cx = sel.center().x.clamp(body.left() + pill_w * 0.5 + 4.0, body.right() - pill_w * 0.5 - 4.0);
+        let pill = Rect::from_center_size(pos2(cx, body.bottom() - 15.0), vec2(pill_w, 20.0));
+        painter.rect_filled(pill, CornerRadius::same(6), p.accent);
+        painter.galley(
+            pos2(pill.center().x - galley.size().x * 0.5, pill.center().y - galley.size().y * 0.5),
+            galley,
+            Color32::WHITE,
+        );
     }
 
     fn draw_footer(&mut self, ui: &mut Ui, p: &ThemePalette, s: &Strings) -> Option<EditorAction> {
@@ -880,6 +1281,27 @@ fn tool_button(ui: &mut Ui, icon: Icon, label: &str, active: bool, enabled: bool
     let icon_rect = Rect::from_center_size(pos2(rect.left() + 11.0 + 7.5, rect.center().y), vec2(15.0, 15.0));
     paint_icon(painter, icon_rect, icon, fg);
     painter.text(pos2(rect.left() + 33.0, rect.center().y), Align2::LEFT_CENTER, label, font, fg);
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn compact_tool_button(ui: &mut Ui, label: &str, enabled: bool, p: &ThemePalette) -> Response {
+    let font = FontId::proportional(13.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), p.text);
+    let size = vec2((galley.size().x + 18.0).max(CONTROL_H), CONTROL_H);
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let hovered = enabled && resp.hovered();
+    let (bg, border, fg) = if hovered {
+        (p.surface3, p.border_strong, p.text)
+    } else {
+        (p.surface2, p.border, if enabled { p.text2 } else { p.text3 })
+    };
+    let painter = ui.painter();
+    painter.rect(rect, CornerRadius::same(8), bg, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {

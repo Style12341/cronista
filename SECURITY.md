@@ -1,12 +1,12 @@
 # Security
 
-Cronista records your screen and what is said. This document describes its architecture, threat model, network activity, local storage, external processes, and known limits as implemented in **Cronista 1.2.2** (native Rust), so users, enterprise security teams, and Microsoft Store reviewers can verify every claim directly against the source code.
+Cronista records your screen and what is said. This document describes its architecture, threat model, network activity, local storage, external processes, and known limits as implemented in **Cronista 1.3.0** (native Rust), so users, enterprise security teams, and Microsoft Store reviewers can verify every claim directly against the source code.
 
 ## Supported versions & reporting a vulnerability
 
 | Version | Status |
 |---------|--------|
-| `1.x` (native Rust) | Supported — security fixes are released for the latest version only (`1.2.2+` recommended) |
+| `1.x` (native Rust) | Supported — security fixes are released for the latest version only (`1.3.0+` recommended) |
 | `<= 0.8.x` (legacy Python / WebView2) | End of life — no longer maintained |
 
 Please report vulnerabilities privately rather than opening a public issue: use **Report a vulnerability** in the **Security** tab of this repository.
@@ -18,7 +18,7 @@ Please report vulnerabilities privately rather than opening a public issue: use 
 | Does it send anything over the network? | No audio, video, transcripts, telemetry, crash reports, update checks, or analytics ever leave your machine. There are no accounts and no cloud APIs. The only outbound HTTPS requests are optional, user-initiated one-time downloads of the local speech runtime/models, all pinned to immutable URLs/commits and SHA-256 verified (see [Network activity & downloaded components](#network-activity--downloaded-components)). |
 | What does it record? | Only between pressing **Record** and **Stop** (max 4 hours per session): in **Screen + Audio** mode, your entire primary monitor, your chosen microphone, and—when **Computer sound** is enabled—all system audio output; in **Audio only** mode, only microphone and optional system audio (no screen capture). |
 | Does it read other files? | Only audio/video files you explicitly drop onto the window or select in the native Windows file dialog (**Transcribe a file**). Cronista reads those files in place with FFmpeg restricted to local files (`-protocol_whitelist file`), and never modifies, moves, copies, or deletes them. |
-| Does it open network ports, run a web browser, or spawn a shell (`cmd.exe`)? | No. Cronista 1.2.2 is a standalone native Rust desktop executable (`eframe`/`egui`). It embeds no web browser/WebView2, listens on no TCP/UDP ports, and never invokes `cmd.exe` or PowerShell. |
+| Does it open network ports, run a web browser, or spawn a shell (`cmd.exe`)? | No. Cronista 1.3.0 is a standalone native Rust desktop executable (`eframe`/`egui`). It embeds no web browser/WebView2, listens on no TCP/UDP ports, and never invokes `cmd.exe` or PowerShell. |
 | Does it need administrator rights? | No. Both the Inno Setup installer (`PrivilegesRequired=lowest`) and the Microsoft Store MSIX package install per-user without elevation. |
 | Is the installer or executable code-signed? | The GitHub Release `.exe` / `.zip` is not yet Authenticode-signed (verify `SHA256SUMS.txt` or build from source). Microsoft Store MSIX packages (`msix/`) are signed by Microsoft upon Store certification. |
 
@@ -35,9 +35,11 @@ Cronista 1.0 was rewritten from scratch as a single native Rust binary (`Cronist
 - **Path containment safeguards (`src/controller.rs`, `src/downloads.rs`):** Deleting, exporting Word/PDF, burning subtitles, updating speaker labels on disk, and revealing fallback folders all enforce `is_direct_child_dir` (canonicalized `folder.parent() == Some(Videos\Cronista)`), preventing arbitrary file writes or deletions even if `library.db` were tampered with. Imported external media (`kind = 'audio' | 'video'`) is never modified or deleted. Downloads reject any filename containing path separators, `..`, or `:`.
 - **Document, subtitle & settings safety (`src/export.rs`, `src/subtitles.rs`, `src/settings.rs`):** Word (`.docx`) exports XML-escape all titles, dates, speaker labels, and transcript text (`xml_escape`); ASS subtitle generation strips override/control characters (`{`, `}`, `\`); speaker labels are whitespace-collapsed and capped at 40 characters; `settings.json` is written atomically via temp file + rename.
 - **Automated CI & dependency auditing (`.github/workflows/ci.yml`, `.github/dependabot.yml`):** Every push/PR and a daily scheduled run execute `cargo test` (including security regression tests), live HTTP `HEAD` verification of all model/runtime mirror URLs (checking HTTP `200` + exact `Content-Length`), `cargo clippy`, and `cargo audit` against `Cargo.lock`, alongside Dependabot updates.
-- **Memory safety & `unsafe` FFI boundary:** All parsing, HTTP transfers, SHA-256 hashing, SQLite access, ZIP/OOXML/PDF export, audio DSP/FFT, and UI code are written in safe Rust. `unsafe` blocks are strictly confined to seven Win32 OS interop locations:
+- **Global voice dictation safety (`src/engine/dictation.rs`):** System-wide voice typing uses OS-managed `RegisterHotKey` (`MOD_NOREPEAT`) rather than a global `WH_KEYBOARD_LL` keyboard hook (so Cronista never intercepts general typing). The floating pill HUD uses `WS_EX_NOACTIVATE` so it never steals focus from terminals or IDEs, and `sanitize_dictation_text` strips `\r`, `\n`, `\t`, and all control characters before calling `SendInput` (`KEYEVENTF_UNICODE`) so voice input can never accidentally press Enter or submit an unreviewed shell command.
+- **Memory safety & `unsafe` FFI boundary:** All parsing, HTTP transfers, SHA-256 hashing, SQLite access, ZIP/OOXML/PDF export, audio DSP/FFT, and UI code are written in safe Rust. `unsafe` blocks are strictly confined to eight Win32 OS interop locations:
   - `src/main.rs` — `SetDefaultDllDirectories` (DLL search-order hardening on startup).
   - `src/controller.rs` — `ShellExecuteW` and `ILCreateFromPathW` / `SHOpenFolderAndSelectItems` / `ILFree`.
+  - `src/engine/dictation.rs` — `RegisterHotKey`, `SendInput` (`KEYEVENTF_UNICODE` after stripping control/newline chars), `Shell_NotifyIconW` (system tray icon), and a non-activating GDI/DWM floating pill HUD (`WS_EX_NOACTIVATE`).
   - `src/engine/wasapi.rs` — Windows COM / WASAPI microphone and loopback audio capture.
   - `src/engine/audio_sources.rs` — Win32 named pipes with explicit SDDL DACL (`ConvertStringSecurityDescriptorToSecurityDescriptorW`, `CreateNamedPipeW`, overlapped I/O) and `QueryPerformanceCounter`.
   - `src/engine/recorders.rs` — `EnumDisplayMonitors` and a temporary 1×1 pixel window used to flush `gfxcapture` on a static screen when stopping.
