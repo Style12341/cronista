@@ -3,15 +3,15 @@
 //! Screen+Audio / Audio-Only recording sessions, file import queue, Canary downloader,
 //! Word/PDF/SRT/TXT exports, and background subtitle burning.
 
-use crate::downloads::{download, missing, DownloadError, RemoteFile};
+use crate::downloads::{download, missing, DownloadError};
 use crate::engine::canary_pass::CanaryPass;
 use crate::engine::ffmpeg_locator::find_ffmpeg;
 use crate::engine::recorders::{pick_microphone, RecorderSettings, WindowsRecorder};
 use crate::engine::video_encoder::{file_probe_args, run_probe, EncoderChoice};
 use crate::engine::session::{RecordingSession, RefinerFactory, SessionEvent};
 use crate::engine::stt::{
-    canary_files, extract_ort_dlls, find_onnxruntime_lib, parakeet_files, CanaryModel,
-    LazyModelManager, ORT_WIN_WHEEL_SHA256, ORT_WIN_WHEEL_SIZE, ORT_WIN_WHEEL_URL,
+    canary_files, extract_ort_dlls, find_onnxruntime_lib, ort_wheel_file, parakeet_files,
+    CanaryModel, LazyModelManager, ORT_WIN_WHEEL_SIZE,
 };
 use crate::engine::transcript::TranscriptionSegment;
 use crate::engine::voices::{line, speakers, SOURCES};
@@ -326,12 +326,7 @@ impl AppController {
 
             if need_ort {
                 let rt_dir = runtime_dir();
-                let wheel = vec![RemoteFile::new(
-                    "onnxruntime-win-x64.whl",
-                    ORT_WIN_WHEEL_URL,
-                    ORT_WIN_WHEEL_SIZE,
-                    ORT_WIN_WHEEL_SHA256,
-                )];
+                let wheel = vec![ort_wheel_file()];
                 let res = download(
                     &rt_dir,
                     &wheel,

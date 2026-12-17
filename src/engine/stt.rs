@@ -17,6 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// Immutable first-party mirror hosted on this repository's `models-v1` release.
+pub const MIRROR_BASE: &str =
+    "https://github.com/ignaciochiappero/cronista/releases/download/models-v1";
+
 const CANARY_BASE: &str =
     "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/5ebc1520cef7b6b318b3526ad17adbfe00bc1bfc";
 
@@ -24,39 +28,56 @@ pub fn canary_files() -> Vec<RemoteFile> {
     vec![
         RemoteFile::new(
             "config.json",
-            format!("{CANARY_BASE}/config.json"),
+            format!("{MIRROR_BASE}/canary-1b-v2-config.json"),
             68,
             "f90ace8e35326dcd47c7330b230644fa0835083ed1e89e2f59aa08ba10d74f54",
-        ),
+        )
+        .with_fallbacks(vec![format!("{CANARY_BASE}/config.json")]),
         RemoteFile::new(
             "vocab.txt",
-            format!("{CANARY_BASE}/vocab.txt"),
+            format!("{MIRROR_BASE}/canary-1b-v2-vocab.txt"),
             208_022,
             "2c9efe6104fd29522ea27ce0e3aef5d37c690af4e5a4232e643e23ca403ffea3",
-        ),
+        )
+        .with_fallbacks(vec![format!("{CANARY_BASE}/vocab.txt")]),
         RemoteFile::new(
             "decoder-model.int8.onnx",
-            format!("{CANARY_BASE}/decoder-model.int8.onnx"),
+            format!("{MIRROR_BASE}/canary-1b-v2-decoder-model.int8.onnx"),
             170_040_374,
             "52d83aa7aad41fbbe4f9dfcd341d784735a6eb4c6eb0d3290fc27a0d8ac39abf",
-        ),
+        )
+        .with_fallbacks(vec![format!("{CANARY_BASE}/decoder-model.int8.onnx")]),
         RemoteFile::new(
             "encoder-model.int8.onnx",
-            format!("{CANARY_BASE}/encoder-model.int8.onnx"),
+            format!("{MIRROR_BASE}/canary-1b-v2-encoder-model.int8.onnx"),
             859_078_138,
             "6d96e9945898e5ace48f4efecd459ca1df81859730be27b8af6b197639403ee1",
-        ),
+        )
+        .with_fallbacks(vec![format!("{CANARY_BASE}/encoder-model.int8.onnx")]),
     ]
 }
 
+// Upstream fallbacks: permanent `onnx-asr-v0.13` tag and its pinned commit `96a516af`.
+const PARAKEET_TAG_BASE: &str =
+    "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/onnx-asr-v0.13";
 const PARAKEET_BASE: &str =
-    "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce";
+    "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/96a516af41686ac16739edcdf3f3292d8cab5789";
 
 pub const ORT_WIN_WHEEL_URL: &str =
     "https://files.pythonhosted.org/packages/a9/3e/27039badc39a1b01628b6b40b1ff1bf4a886e6dfb2f311c483606b7c86f7/onnxruntime-1.32.0-cp312-cp312-win_amd64.whl";
 pub const ORT_WIN_WHEEL_SIZE: u64 = 16_698_767;
 pub const ORT_WIN_WHEEL_SHA256: &str =
     "efe7456952c243a05a53d5b8732953625144642c2f3989094277f6217f0c0c40";
+
+pub fn ort_wheel_file() -> RemoteFile {
+    RemoteFile::new(
+        "onnxruntime-win-x64.whl",
+        format!("{MIRROR_BASE}/onnxruntime-1.32.0-cp312-cp312-win_amd64.whl"),
+        ORT_WIN_WHEEL_SIZE,
+        ORT_WIN_WHEEL_SHA256,
+    )
+    .with_fallbacks(vec![ORT_WIN_WHEEL_URL.to_string()])
+}
 
 /// Hash-checks a model folder against its pinned files the first time it is loaded in
 /// this run; later loads (after an idle unload) skip the check.
@@ -75,34 +96,54 @@ pub fn parakeet_files() -> Vec<RemoteFile> {
     vec![
         RemoteFile::new(
             "config.json",
-            format!("{PARAKEET_BASE}/config.json"),
+            format!("{MIRROR_BASE}/parakeet-v3-config.json"),
             97,
             "666903c76b9798caf2c210afd4f6cd60b08a8dbf9800ec8d7a3bc0d2148ac466",
-        ),
+        )
+        .with_fallbacks(vec![
+            format!("{PARAKEET_TAG_BASE}/config.json"),
+            format!("{PARAKEET_BASE}/config.json"),
+        ]),
         RemoteFile::new(
             "vocab.txt",
-            format!("{PARAKEET_BASE}/vocab.txt"),
+            format!("{MIRROR_BASE}/parakeet-v3-vocab.txt"),
             93_939,
             "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
-        ),
+        )
+        .with_fallbacks(vec![
+            format!("{PARAKEET_TAG_BASE}/vocab.txt"),
+            format!("{PARAKEET_BASE}/vocab.txt"),
+        ]),
         RemoteFile::new(
             "nemo128.onnx",
-            format!("{PARAKEET_BASE}/nemo128.onnx"),
+            format!("{MIRROR_BASE}/parakeet-v3-nemo128.onnx"),
             139_764,
             "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f",
-        ),
+        )
+        .with_fallbacks(vec![
+            format!("{PARAKEET_TAG_BASE}/nemo128.onnx"),
+            format!("{PARAKEET_BASE}/nemo128.onnx"),
+        ]),
         RemoteFile::new(
             "decoder_joint-model.int8.onnx",
-            format!("{PARAKEET_BASE}/decoder_joint-model.int8.onnx"),
+            format!("{MIRROR_BASE}/parakeet-v3-decoder_joint-model.int8.onnx"),
             18_202_004,
             "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70",
-        ),
+        )
+        .with_fallbacks(vec![
+            format!("{PARAKEET_TAG_BASE}/decoder_joint-model.int8.onnx"),
+            format!("{PARAKEET_BASE}/decoder_joint-model.int8.onnx"),
+        ]),
         RemoteFile::new(
             "encoder-model.int8.onnx",
-            format!("{PARAKEET_BASE}/encoder-model.int8.onnx"),
+            format!("{MIRROR_BASE}/parakeet-v3-encoder-model.int8.onnx"),
             652_183_999,
             "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
-        ),
+        )
+        .with_fallbacks(vec![
+            format!("{PARAKEET_TAG_BASE}/encoder-model.int8.onnx"),
+            format!("{PARAKEET_BASE}/encoder-model.int8.onnx"),
+        ]),
     ]
 }
 

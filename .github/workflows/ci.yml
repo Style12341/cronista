@@ -5,9 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
   schedule:
-    # Weekly security audit of Cargo.lock against RustSec advisories
-    - cron: "0 9 * * 1"
+    # Daily RustSec dependency audit and download mirror URL health check
+    - cron: "0 9 * * *"
 
 permissions:
   contents: read
@@ -30,6 +31,9 @@ jobs:
 
       - name: Run test suite (including security regression tests)
         run: cargo test --verbose
+
+      - name: Verify live download mirror URLs (HTTP 200 + exact Content-Length)
+        run: cargo test --test parity_tests test_live_all_download_urls_reachable -- --ignored --nocapture
 
       - name: Run Clippy lints
         run: cargo clippy --all-targets

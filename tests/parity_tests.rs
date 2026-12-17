@@ -947,23 +947,180 @@ fn test_security_subtitles_filename_sanitization() {
 
 #[test]
 fn test_security_all_remote_files_have_pinned_commits_and_sha256() {
-    use cronista::engine::stt::{canary_files, parakeet_files, ORT_WIN_WHEEL_SHA256, ORT_WIN_WHEEL_URL};
+    use cronista::engine::stt::{
+        canary_files, ort_wheel_file, parakeet_files, MIRROR_BASE, ORT_WIN_WHEEL_SHA256,
+        ORT_WIN_WHEEL_URL,
+    };
 
     let is_sha256 = |s: &str| s.len() == 64 && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
 
     assert!(ORT_WIN_WHEEL_URL.starts_with("https://files.pythonhosted.org/"));
     assert!(is_sha256(ORT_WIN_WHEEL_SHA256));
 
-    for file in parakeet_files().into_iter().chain(canary_files()) {
-        assert!(file.url.starts_with("https://huggingface.co/"), "non-HTTPS URL: {}", file.url);
+    let all_files: Vec<RemoteFile> = parakeet_files()
+        .into_iter()
+        .chain(canary_files())
+        .chain(std::iter::once(ort_wheel_file()))
+        .collect();
+
+    for file in all_files {
         assert!(
-            !file.url.contains("/resolve/main/"),
-            "unpinned mutable branch URL: {}",
+            file.url.starts_with(MIRROR_BASE),
+            "primary URL must point to first-party mirror ({MIRROR_BASE}): {}",
             file.url
         );
+        let urls = file.all_urls();
+        assert!(
+            urls.len() >= 2,
+            "every downloadable file must have at least one fallback mirror: {}",
+            file.name
+        );
+        for url in urls {
+            assert!(url.starts_with("https://"), "non-HTTPS URL: {url}");
+            assert!(
+                url.starts_with(MIRROR_BASE)
+                    || url.starts_with("https://huggingface.co/")
+                    || url.starts_with("https://files.pythonhosted.org/"),
+                "unexpected download host: {url}"
+            );
+            assert!(
+                !url.contains("/resolve/main/"),
+                "unpinned mutable branch URL: {url}"
+            );
+        }
         assert!(file.size > 0, "zero size for {}", file.name);
         assert!(is_sha256(&file.sha256), "missing/invalid SHA-256 for {}", file.name);
     }
+}
+
+#[test]
+fn test_security_downloads_failover_to_mirror_on_404_and_corrupt_primary() {
+    let dir = TempDir::new().unwrap();
+    let good_payload = b"verified model payload bytes 1234567890".to_vec();
+    let corrupt_payload = b"tampered model payload bytes 0000000000".to_vec();
+    assert_eq!(good_payload.len(), corrupt_payload.len());
+
+    let expected_sha: String = Sha256::digest(&good_payload)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let addr = server.server_addr().to_ip().unwrap();
+    let g_srv = good_payload.clone();
+    let c_srv = corrupt_payload.clone();
+    let srv_handle = Arc::clone(&server);
+    std::thread::spawn(move || {
+        for _ in 0..5 {
+            let Ok(req) = srv_handle.recv() else { break };
+            match req.url() {
+                "/missing" => {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string("Not Found").with_status_code(404),
+                    );
+                }
+                "/corrupt" => {
+                    let _ = req.respond(tiny_http::Response::from_data(c_srv.clone()));
+                }
+                "/good" => {
+                    let _ = req.respond(tiny_http::Response::from_data(g_srv.clone()));
+                }
+                _ => {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string("Bad Path").with_status_code(400),
+                    );
+                }
+            }
+        }
+    });
+
+    // Primary returns 404, first fallback serves wrong bytes (SHA-256 mismatch),
+    // second fallback serves the valid payload -> download must recover cleanly.
+    let files = vec![RemoteFile::new(
+        "model.bin",
+        format!("http://{addr}/missing"),
+        good_payload.len() as u64,
+        expected_sha.clone(),
+    )
+    .with_fallbacks(vec![
+        format!("http://{addr}/corrupt"),
+        format!("http://{addr}/good"),
+    ])];
+    download_with_chunk(dir.path(), &files, 16, |_, _| {}, || false, 10).unwrap();
+    assert_eq!(fs::read(dir.path().join("model.bin")).unwrap(), good_payload);
+    assert!(!dir.path().join("model.bin.part").exists());
+
+    // When every mirror fails (404 + corrupt), fail cleanly with no leftovers.
+    let dir2 = TempDir::new().unwrap();
+    let all_bad = vec![RemoteFile::new(
+        "model.bin",
+        format!("http://{addr}/missing"),
+        good_payload.len() as u64,
+        expected_sha,
+    )
+    .with_fallbacks(vec![format!("http://{addr}/corrupt")])];
+    let res = download_with_chunk(dir2.path(), &all_bad, 16, |_, _| {}, || false, 10);
+    assert!(matches!(res, Err(DownloadError::Failed(_))));
+    assert!(!dir2.path().join("model.bin").exists());
+    assert!(!dir2.path().join("model.bin.part").exists());
+}
+
+/// Live network health check (run in CI and before releases with `-- --ignored`):
+/// verifies every primary and fallback download URL returns HTTP 200 with exact `Content-Length`.
+#[test]
+#[ignore]
+fn test_live_all_download_urls_reachable() {
+    use cronista::engine::stt::{canary_files, ort_wheel_file, parakeet_files};
+    use std::time::Duration;
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .redirects(10)
+        .user_agent("Cronista-HealthCheck")
+        .build();
+
+    let all_files: Vec<RemoteFile> = parakeet_files()
+        .into_iter()
+        .chain(canary_files())
+        .chain(std::iter::once(ort_wheel_file()))
+        .collect();
+
+    let mut checked = 0usize;
+    for file in all_files {
+        for url in file.all_urls() {
+            let resp = agent
+                .head(url)
+                .set("Accept-Encoding", "identity")
+                .call()
+                .unwrap_or_else(|e| panic!("HEAD failed for {} ({url}): {e}", file.name));
+            assert_eq!(
+                resp.status(),
+                200,
+                "expected HTTP 200 for {} ({url}), got {}",
+                file.name,
+                resp.status()
+            );
+            let len: u64 = resp
+                .header("Content-Length")
+                .or_else(|| resp.header("X-Linked-Size"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing Content-Length/X-Linked-Size header for {} ({url}); headers={:?}",
+                        file.name,
+                        resp.headers_names()
+                    )
+                })
+                .parse()
+                .unwrap_or_else(|e| panic!("invalid Content-Length for {} ({url}): {e}", file.name));
+            assert_eq!(
+                len, file.size,
+                "Content-Length mismatch for {} ({url}): got {len}, expected {}",
+                file.name, file.size
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 25, "expected at least 25 mirror URLs checked, got {checked}");
 }
 
 #[test]

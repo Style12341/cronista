@@ -17,6 +17,7 @@ pub const DEFAULT_CHUNK: usize = 1 << 20; // 1 MiB
 pub struct RemoteFile {
     pub name: String,
     pub url: String,
+    pub fallback_urls: Vec<String>,
     pub size: u64,
     pub sha256: String,
 }
@@ -26,9 +27,24 @@ impl RemoteFile {
         Self {
             name: name.into(),
             url: url.into(),
+            fallback_urls: Vec::new(),
             size,
             sha256: sha256.into(),
         }
+    }
+
+    pub fn with_fallbacks(mut self, fallbacks: Vec<String>) -> Self {
+        self.fallback_urls = fallbacks;
+        self
+    }
+
+    pub fn all_urls(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(1 + self.fallback_urls.len());
+        out.push(self.url.as_str());
+        for u in &self.fallback_urls {
+            out.push(u.as_str());
+        }
+        out
     }
 }
 
@@ -129,10 +145,12 @@ where
             ));
         }
         #[cfg(not(debug_assertions))]
-        if !file.url.starts_with("https://") {
-            return Err(DownloadError::Failed(
-                "Insecure download URL rejected (HTTPS required).".to_string(),
-            ));
+        for u in file.all_urls() {
+            if !u.starts_with("https://") {
+                return Err(DownloadError::Failed(
+                    "Insecure download URL rejected (HTTPS required).".to_string(),
+                ));
+            }
         }
     }
 
@@ -156,96 +174,37 @@ where
 
     for file in &todo {
         let part = folder.join(format!("{}.part", file.name));
-        let mut have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        if have > file.size {
-            have = 0;
-        }
+        let mut last_err = None;
+        let mut succeeded = false;
 
-        let mut req = agent.get(&file.url).set("User-Agent", "Cronista");
-        if have > 0 {
-            req = req.set("Range", &format!("bytes={have}-"));
-        }
-
-        let resp = match req.call() {
-            Ok(r) => r,
-            Err(ureq::Error::Status(code, _)) => {
-                return Err(DownloadError::Failed(format!(
-                    "Downloading the model failed (HTTP {code}). Check the connection and try again."
-                )));
-            }
-            Err(ureq::Error::Transport(t)) => {
-                return Err(DownloadError::Failed(format!(
-                    "Downloading the model failed ({t}). Check the connection and try again."
-                )));
-            }
-        };
-
-        #[cfg(not(debug_assertions))]
-        if !resp.get_url().starts_with("https://") {
-            return Err(DownloadError::Failed(
-                "Insecure redirect rejected (HTTPS required).".to_string(),
-            ));
-        }
-
-        if have > 0 && resp.status() != 206 {
-            have = 0;
-        }
-
-        let mut out = if have > 0 {
-            OpenOptions::new().create(true).append(true).open(&part)
-        } else {
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&part)
-        }
-        .map_err(|e| {
-            DownloadError::Failed(format!(
-                "Downloading the model failed ({e}). Check the connection and try again."
-            ))
-        })?;
-
-        let mut reader = resp.into_reader();
-        loop {
-            let n = match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    return Err(DownloadError::Failed(format!(
-                        "Downloading the model failed ({e}). Check the connection and try again."
-                    )));
+        for url in file.all_urls() {
+            match download_from_url(
+                &agent,
+                url,
+                &part,
+                file,
+                chunk_size,
+                &mut buf,
+                done,
+                total,
+                &mut progress,
+                &stopped,
+            ) {
+                Ok(()) => {
+                    succeeded = true;
+                    break;
                 }
-            };
-            out.write_all(&buf[..n]).map_err(|e| {
-                DownloadError::Failed(format!(
-                    "Downloading the model failed ({e}). Check the connection and try again."
-                ))
-            })?;
-            have += n as u64;
-            progress(done + have, total);
-            if stopped() {
-                return Err(DownloadError::Cancelled);
+                Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+                Err(DownloadError::Failed(msg)) => {
+                    last_err = Some(msg);
+                }
             }
         }
-        drop(out);
 
-        if have < file.size {
-            return Err(DownloadError::Failed(
-                "Downloading the model failed (the connection ended early). Check the connection and try again."
-                    .to_string(),
-            ));
-        }
-        let actual_sha = sha256_file(&part, chunk_size).map_err(|e| {
-            DownloadError::Failed(format!(
-                "Downloading the model failed ({e}). Check the connection and try again."
-            ))
-        })?;
-        if have > file.size || file.sha256.is_empty() || actual_sha != file.sha256 {
-            let _ = fs::remove_file(&part);
-            return Err(DownloadError::Failed(
-                "The downloaded model is not the expected one. Try again.".to_string(),
-            ));
+        if !succeeded {
+            return Err(DownloadError::Failed(last_err.unwrap_or_else(|| {
+                "Downloading the model failed. Check the connection and try again.".to_string()
+            })));
         }
 
         let dest = folder.join(&file.name);
@@ -261,5 +220,116 @@ where
     }
 
     progress(total, total);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_from_url<P, S>(
+    agent: &ureq::Agent,
+    url: &str,
+    part: &Path,
+    file: &RemoteFile,
+    chunk_size: usize,
+    buf: &mut [u8],
+    done: u64,
+    total: u64,
+    progress: &mut P,
+    stopped: &S,
+) -> Result<(), DownloadError>
+where
+    P: FnMut(u64, u64),
+    S: Fn() -> bool,
+{
+    let mut have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    if have > file.size {
+        have = 0;
+    }
+
+    let mut req = agent.get(url).set("User-Agent", "Cronista");
+    if have > 0 {
+        req = req.set("Range", &format!("bytes={have}-"));
+    }
+
+    let resp = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(DownloadError::Failed(format!(
+                "Downloading the model failed (HTTP {code}). Check the connection and try again."
+            )));
+        }
+        Err(ureq::Error::Transport(t)) => {
+            return Err(DownloadError::Failed(format!(
+                "Downloading the model failed ({t}). Check the connection and try again."
+            )));
+        }
+    };
+
+    #[cfg(not(debug_assertions))]
+    if !resp.get_url().starts_with("https://") {
+        return Err(DownloadError::Failed(
+            "Insecure redirect rejected (HTTPS required).".to_string(),
+        ));
+    }
+
+    if have > 0 && resp.status() != 206 {
+        have = 0;
+    }
+
+    let mut out = if have > 0 {
+        OpenOptions::new().create(true).append(true).open(part)
+    } else {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(part)
+    }
+    .map_err(|e| {
+        DownloadError::Failed(format!(
+            "Downloading the model failed ({e}). Check the connection and try again."
+        ))
+    })?;
+
+    let mut reader = resp.into_reader();
+    loop {
+        let n = match reader.read(buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                return Err(DownloadError::Failed(format!(
+                    "Downloading the model failed ({e}). Check the connection and try again."
+                )));
+            }
+        };
+        out.write_all(&buf[..n]).map_err(|e| {
+            DownloadError::Failed(format!(
+                "Downloading the model failed ({e}). Check the connection and try again."
+            ))
+        })?;
+        have += n as u64;
+        progress(done + have, total);
+        if stopped() {
+            return Err(DownloadError::Cancelled);
+        }
+    }
+    drop(out);
+
+    if have < file.size {
+        return Err(DownloadError::Failed(
+            "Downloading the model failed (the connection ended early). Check the connection and try again."
+                .to_string(),
+        ));
+    }
+    let actual_sha = sha256_file(part, chunk_size).map_err(|e| {
+        DownloadError::Failed(format!(
+            "Downloading the model failed ({e}). Check the connection and try again."
+        ))
+    })?;
+    if have > file.size || file.sha256.is_empty() || actual_sha != file.sha256 {
+        let _ = fs::remove_file(part);
+        return Err(DownloadError::Failed(
+            "The downloaded model is not the expected one. Try again.".to_string(),
+        ));
+    }
     Ok(())
 }
