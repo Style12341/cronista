@@ -1085,42 +1085,73 @@ fn test_live_all_download_urls_reachable() {
         .chain(std::iter::once(ort_wheel_file()))
         .collect();
 
-    let mut checked = 0usize;
+    let mut primary_ok = 0usize;
+    let mut fallback_ok = 0usize;
+    let mut fallback_warn = 0usize;
     for file in all_files {
-        for url in file.all_urls() {
-            let resp = agent
-                .head(url)
-                .set("Accept-Encoding", "identity")
-                .call()
-                .unwrap_or_else(|e| panic!("HEAD failed for {} ({url}): {e}", file.name));
-            assert_eq!(
-                resp.status(),
-                200,
-                "expected HTTP 200 for {} ({url}), got {}",
-                file.name,
-                resp.status()
-            );
-            let len: u64 = resp
-                .header("Content-Length")
-                .or_else(|| resp.header("X-Linked-Size"))
-                .unwrap_or_else(|| {
-                    panic!(
-                        "missing Content-Length/X-Linked-Size header for {} ({url}); headers={:?}",
-                        file.name,
-                        resp.headers_names()
-                    )
-                })
-                .parse()
-                .unwrap_or_else(|e| panic!("invalid Content-Length for {} ({url}): {e}", file.name));
-            assert_eq!(
-                len, file.size,
-                "Content-Length mismatch for {} ({url}): got {len}, expected {}",
-                file.name, file.size
-            );
-            checked += 1;
+        // 1. Primary first-party mirror MUST always return HTTP 200 + exact Content-Length.
+        let primary_url = file.url.as_str();
+        let resp = agent
+            .head(primary_url)
+            .set("Accept-Encoding", "identity")
+            .call()
+            .unwrap_or_else(|e| panic!("Primary mirror HEAD failed for {} ({primary_url}): {e}", file.name));
+        assert_eq!(
+            resp.status(),
+            200,
+            "expected HTTP 200 for primary {} ({primary_url}), got {}",
+            file.name,
+            resp.status()
+        );
+        let len: u64 = resp
+            .header("Content-Length")
+            .or_else(|| resp.header("X-Linked-Size"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing Content-Length/X-Linked-Size header for {} ({primary_url}); headers={:?}",
+                    file.name,
+                    resp.headers_names()
+                )
+            })
+            .parse()
+            .unwrap_or_else(|e| panic!("invalid Content-Length for {} ({primary_url}): {e}", file.name));
+        assert_eq!(
+            len, file.size,
+            "Content-Length mismatch for primary {} ({primary_url}): got {len}, expected {}",
+            file.name, file.size
+        );
+        primary_ok += 1;
+
+        // 2. Upstream third-party fallbacks (Hugging Face / PyPI): verify Content-Length when reachable,
+        //    and warn without failing CI if an external upstream commit disappears (primary mirror still serves users).
+        for url in &file.fallback_urls {
+            match agent.head(url).set("Accept-Encoding", "identity").call() {
+                Ok(r) if r.status() == 200 => {
+                    if let Some(raw_len) = r.header("Content-Length").or_else(|| r.header("X-Linked-Size")) {
+                        let flen: u64 = raw_len
+                            .parse()
+                            .unwrap_or_else(|e| panic!("invalid Content-Length for fallback {} ({url}): {e}", file.name));
+                        assert_eq!(
+                            flen, file.size,
+                            "Content-Length mismatch for fallback {} ({url}): got {flen}, expected {}",
+                            file.name, file.size
+                        );
+                    }
+                    fallback_ok += 1;
+                }
+                Ok(r) => {
+                    eprintln!("WARN: fallback {} ({url}) returned HTTP {}", file.name, r.status());
+                    fallback_warn += 1;
+                }
+                Err(e) => {
+                    eprintln!("WARN: fallback {} ({url}) unreachable: {e}", file.name);
+                    fallback_warn += 1;
+                }
+            }
         }
     }
-    assert!(checked >= 25, "expected at least 25 mirror URLs checked, got {checked}");
+    eprintln!("Mirror health check: {primary_ok} primary OK, {fallback_ok} fallback OK, {fallback_warn} fallback warnings");
+    assert_eq!(primary_ok, 10, "expected all 10 primary mirror files verified");
 }
 
 #[test]
