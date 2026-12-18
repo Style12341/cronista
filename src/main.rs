@@ -36,6 +36,18 @@ fn main() -> eframe::Result<()> {
         println!("cronista-rs idle RAM (headless): {ram:.2} MB");
         return Ok(());
     }
+    // Linux: forward a dictation toggle to the running instance (bind this command to a
+    // desktop custom shortcut on Wayland, where global key grabs are not available).
+    #[cfg(target_os = "linux")]
+    if args.iter().any(|a| a == "--toggle-dictation") {
+        match cronista::ipc::send_command(cronista::ipc::IpcCommand::ToggleDictation) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("cronista: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Cronista")
