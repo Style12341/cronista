@@ -131,6 +131,16 @@ Triggers:
 - **`cronista --toggle-dictation`** starts or stops dictation in the running instance. On Wayland, bind it to a custom shortcut: on KDE, *System Settings → Keyboard → Shortcuts → Add New → Command or Script*.
 - **`pkill -USR2 cronista`** also toggles dictation.
 
+Desktop integration: Wayland compositors take the window icon from a desktop entry, not from the app. Install `packaging/linux/cronista.desktop` and the icon so the launcher, taskbar and window show it:
+
+```sh
+install -Dm755 target/release/cronista ~/.local/bin/cronista
+install -Dm644 packaging/linux/cronista.desktop ~/.local/share/applications/cronista.desktop
+install -Dm644 assets/logo.svg ~/.local/share/icons/hicolor/scalable/apps/cronista.svg
+```
+
+The entry also has a *Toggle Dictation* action (right-click the launcher icon).
+
 ### Build the installer
 
 ```powershell

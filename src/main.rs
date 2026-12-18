@@ -51,6 +51,9 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Cronista")
+        // Wayland ignores runtime window icons; the compositor matches this
+        // app id to packaging/linux/cronista.desktop to find the icon.
+        .with_app_id("cronista")
         .with_decorations(false)
         .with_inner_size([1140.0, 748.0])
         .with_min_inner_size([640.0, 600.0])
