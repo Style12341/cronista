@@ -116,7 +116,7 @@ cargo build --release
 ./target/release/cronista
 ```
 
-Build requirements: Rust stable, a C compiler, and the ALSA development files (`alsa-lib` on Arch, `libasound2-dev` on Debian/Ubuntu). Runtime pieces:
+Build requirements: Rust stable, a C compiler, `pkg-config`, and the ALSA development files (`alsa-lib` on Arch; on Debian/Ubuntu: `sudo apt install build-essential pkg-config libasound2-dev`). Runtime pieces:
 
 | | |
 |---|---|
@@ -141,6 +141,8 @@ install -Dm644 assets/logo.svg ~/.local/share/icons/hicolor/scalable/apps/cronis
 
 The entry also has a *Toggle Dictation* action (right-click the launcher icon).
 
+Files can't be dragged onto the window in a native Wayland session yet: the windowing library eframe uses (winit 0.30) doesn't deliver dropped files on Wayland, and support is pending upstream (winit 0.31+ and an eframe release on it). *Transcribe a file* works: click it and pick the file in the system file dialog (the XDG portal). On X11, dragging works.
+
 ### Build the installer
 
 ```powershell
@@ -161,6 +163,7 @@ FFmpeg is not bundled in the v1.0.0 installer: Cronista uses `ffmpeg.exe` from `
 - Only the main screen is recorded, all of it: not another monitor, a single window or a region.
 - Spanish and English are the languages it is made and tested for.
 - On Linux, voice dictation works (see [Linux](#linux)); the recorder (microphone only) has only been tried in WSL. macOS has neither.
+- On Linux, Cronista uses the system default microphone: the device list isn't read yet, so change the microphone in your system sound settings.
 - There is no automatic update: a new version is a new download.
 
 ## License

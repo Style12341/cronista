@@ -166,6 +166,8 @@ pub enum UiEvent {
         ok: bool,
         label: String,
     },
+    /// Global shortcuts cannot be registered at all (for example on pure Wayland).
+    DictationHotkeyUnavailable,
     DictationActive(bool),
     DictationTranscribed(String),
     DictationSessionUpdated {
@@ -299,6 +301,7 @@ impl AppController {
                     DictationEvent::HotkeyStatus { ok, label } => {
                         c.emit(UiEvent::DictationHotkeyStatus { ok, label })
                     }
+                    DictationEvent::HotkeyUnavailable => c.emit(UiEvent::DictationHotkeyUnavailable),
                     DictationEvent::ActiveChanged(active) => {
                         c.emit(UiEvent::DictationActive(active))
                     }

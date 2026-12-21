@@ -127,6 +127,10 @@ pub enum DictationEvent {
     ShowMainWindow,
     QuitApp,
     HotkeyStatus { ok: bool, label: String },
+    /// Global shortcuts cannot be registered at all (Linux without an X server, such as a
+    /// pure Wayland session). Only the Linux host emits it.
+    #[cfg_attr(windows, allow(dead_code))]
+    HotkeyUnavailable,
     ActiveChanged(bool),
     Transcribed(String),
     Error(String),

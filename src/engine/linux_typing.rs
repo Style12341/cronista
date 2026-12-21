@@ -119,8 +119,22 @@ pub fn dotool_script(text: &str) -> String {
     }
 }
 
-/// Longest time a typing tool may run before it is killed.
+/// Time a typing tool always gets, whatever the text length (startup, short commands).
 const TOOL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Extra time per typed character: the tools send one key event pair per character with a
+/// small delay (ydotool defaults to 12 ms per key event), so long dictations take a while.
+const PER_CHAR_TIMEOUT: Duration = Duration::from_millis(30);
+/// Upper bound so a stuck tool is still killed in reasonable time.
+const MAX_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a tool that types `text` one character at a time may run before it is killed.
+fn typing_timeout(text: &str) -> Duration {
+    let chars = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
+    PER_CHAR_TIMEOUT
+        .checked_mul(chars)
+        .and_then(|extra| TOOL_TIMEOUT.checked_add(extra))
+        .map_or(MAX_TOOL_TIMEOUT, |t| t.min(MAX_TOOL_TIMEOUT))
+}
 /// How long the clipboard keeps the dictated text before the previous content is restored.
 const CLIPBOARD_RESTORE_DELAY: Duration = Duration::from_millis(500);
 
@@ -192,37 +206,43 @@ fn run_with_timeout(
     if status.success() {
         return Ok(());
     }
+    // stderr can echo the dictated text, and `ToolError` messages are shown in desktop
+    // notifications, so the details only go to the log.
     let mut stderr = String::new();
     if let Some(pipe) = child.stderr.take() {
         let _ = pipe.take(4096).read_to_string(&mut stderr);
     }
-    Err(ToolError::Failed(format!("{tool} failed ({status}): {}", stderr.trim())))
+    eprintln!("cronista: dictation: {tool} failed ({status}): {}", stderr.trim());
+    Err(ToolError::Failed(format!("{tool} could not type the text")))
 }
 
 /// Runs `tool` (resolved to the absolute path `bin`) to type `text`.
 fn type_with_tool(tool: TypingTool, bin: &Path, text: &str) -> Result<(), ToolError> {
     let name = tool.binary();
+    // Every tool types one character at a time, so the timeout scales with the text.
+    let timeout = typing_timeout(text);
     match tool {
         TypingTool::Kwtype | TypingTool::Wtype => run_with_timeout(
             Command::new(bin).arg("--").arg(text),
             name,
             None,
-            TOOL_TIMEOUT,
+            timeout,
         ),
         TypingTool::Ydotool => run_with_timeout(
             Command::new(bin).args(["type", "--"]).arg(text),
             name,
             None,
-            TOOL_TIMEOUT,
+            timeout,
         ),
         TypingTool::Xdotool => {
+            // xdotool waits 12 ms between keys by default; 1 ms keeps long dictations fast.
             let res = run_with_timeout(
                 Command::new(bin)
-                    .args(["type", "--clearmodifiers", "--"])
+                    .args(["type", "--clearmodifiers", "--delay", "1", "--"])
                     .arg(text),
                 name,
                 None,
-                TOOL_TIMEOUT,
+                timeout,
             );
             // `--clearmodifiers` can leave a synthetic modifier latched if the user releases
             // it while xdotool is typing (see Handy #1817); release them unconditionally.
@@ -241,7 +261,7 @@ fn type_with_tool(tool: TypingTool, bin: &Path, text: &str) -> Result<(), ToolEr
             &mut Command::new(bin),
             name,
             Some(dotool_script(text).as_bytes()),
-            TOOL_TIMEOUT,
+            timeout,
         ),
     }
 }
@@ -270,34 +290,49 @@ fn type_with_enigo(text: &str) -> Result<(), String> {
     enigo.text(text).map_err(|e| format!("enigo: {e}"))
 }
 
+/// Puts the previous clipboard text back when dropped, so every return path restores it.
+///
+/// It owns the `Clipboard` on purpose: on X11/Wayland the clipboard is served by the owning
+/// process, so dropping it before the paste would empty the clipboard.
+struct ClipboardRestore {
+    clipboard: arboard::Clipboard,
+    previous: Option<String>,
+}
+
+impl Drop for ClipboardRestore {
+    fn drop(&mut self) {
+        let _ = match self.previous.take() {
+            Some(prev) => self.clipboard.set_text(prev),
+            None => self.clipboard.clear(),
+        };
+    }
+}
+
 /// Pastes `text` through the clipboard, then puts the previous clipboard text back.
 fn paste_with_clipboard(text: &str) -> Result<(), String> {
     use enigo::{Direction, Enigo, Key, Keyboard, Settings};
-    // The same `Clipboard` stays alive until the restore: on X11/Wayland the clipboard is
-    // served by the owning process, so dropping it early would empty it before the paste.
+    // Created first, so the clipboard is never touched when keystrokes cannot be sent.
+    let mut enigo = Enigo::new(&Settings::default()).map_err(|e| format!("enigo: {e}"))?;
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
     let previous = clipboard.get_text().ok();
-    clipboard
+    let mut guard = ClipboardRestore { clipboard, previous };
+    guard
+        .clipboard
         .set_text(text.to_string())
         .map_err(|e| format!("clipboard: {e}"))?;
-    let mut enigo = Enigo::new(&Settings::default()).map_err(|e| format!("enigo: {e}"))?;
-    let mut combo = || -> Result<(), enigo::InputError> {
-        enigo.key(Key::Control, Direction::Press)?;
-        enigo.key(Key::Shift, Direction::Press)?;
-        enigo.key(Key::Unicode('v'), Direction::Click)?;
-        enigo.key(Key::Shift, Direction::Release)?;
-        enigo.key(Key::Control, Direction::Release)
-    };
-    let res = combo().map_err(|e| format!("paste shortcut: {e}"));
+    let pressed = enigo
+        .key(Key::Control, Direction::Press)
+        .and_then(|()| enigo.key(Key::Shift, Direction::Press))
+        .and_then(|()| enigo.key(Key::Unicode('v'), Direction::Click));
+    // Released whatever happened above, so no modifier is left latched.
+    let released_shift = enigo.key(Key::Shift, Direction::Release);
+    let released_control = enigo.key(Key::Control, Direction::Release);
+    let res = pressed
+        .and(released_shift)
+        .and(released_control)
+        .map_err(|e| format!("paste shortcut: {e}"));
+    // Give the focused app time to read the clipboard before `guard` restores it.
     thread::sleep(CLIPBOARD_RESTORE_DELAY);
-    match previous {
-        Some(prev) => {
-            let _ = clipboard.set_text(prev);
-        }
-        None => {
-            let _ = clipboard.clear();
-        }
-    }
     res
 }
 
@@ -502,15 +537,28 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_that_ran_and_failed_reports_failure_with_stderr() {
+    fn a_tool_that_ran_and_failed_reports_a_generic_failure_without_stderr() {
+        // Tool stderr can echo the dictated text, and the message ends up in a desktop
+        // notification, so it is only logged.
         let err = run_with_timeout(
-            Command::new("sh").args(["-c", "echo boom >&2; exit 3"]),
+            Command::new("sh").args(["-c", "echo secret dictation >&2; exit 3"]),
             "sh",
             None,
             TOOL_TIMEOUT,
         )
         .unwrap_err();
-        assert!(matches!(&err, ToolError::Failed(m) if m.contains("boom")), "{err:?}");
+        assert!(matches!(&err, ToolError::Failed(m) if m.contains("sh")), "{err:?}");
+        assert!(!err.message().contains("secret"), "{err:?}");
+    }
+
+    #[test]
+    fn typing_timeout_grows_with_text_length_up_to_a_cap() {
+        assert_eq!(typing_timeout(""), TOOL_TIMEOUT);
+        assert_eq!(typing_timeout("ab"), TOOL_TIMEOUT + PER_CHAR_TIMEOUT * 2);
+        // Counted in characters, not bytes.
+        assert_eq!(typing_timeout("ñé"), typing_timeout("ab"));
+        assert!(typing_timeout(&"a".repeat(1000)) > typing_timeout(&"a".repeat(100)));
+        assert_eq!(typing_timeout(&"a".repeat(1_000_000)), MAX_TOOL_TIMEOUT);
     }
 
     #[test]

@@ -65,10 +65,13 @@ enum Action {
 }
 
 /// The dictation state machine: what `trigger` does in `mode` while the session is in
-/// `phase`.
-fn decide(trigger: Trigger, mode: DictationMode, phase: SessionPhase) -> Action {
+/// `phase`. While dictation is disabled (`enabled == false`) nothing new starts, whatever
+/// the trigger (hotkey, `--toggle-dictation` or SIGUSR2); a session already running can
+/// still be stopped or cancelled.
+fn decide(trigger: Trigger, mode: DictationMode, phase: SessionPhase, enabled: bool) -> Action {
     use SessionPhase::*;
     match (trigger, phase) {
+        (Trigger::Pressed, Idle) if !enabled => Action::Ignore,
         (Trigger::Pressed, Idle) => Action::Start,
         (Trigger::Pressed, Recording) if mode == DictationMode::Toggle => Action::Stop,
         // Push-to-talk: key auto-repeat while held must not restart or stop anything.
@@ -136,7 +139,8 @@ fn msg(cfg: &DictationConfig, es: &str, en: &str) -> String {
 
 /// Applies `trigger` to the current session.
 fn handle_trigger(shared: &Arc<Shared>, trigger: Trigger, mode: DictationMode) {
-    match decide(trigger, mode, shared.phase()) {
+    let enabled = shared.config.lock().unwrap().enabled;
+    match decide(trigger, mode, shared.phase(), enabled) {
         Action::Start => start_dictation_worker(Arc::clone(shared)),
         Action::Stop => stop_active_dictation(shared, false),
         Action::Cancel => stop_active_dictation(shared, true),
@@ -170,6 +174,10 @@ fn report_error(shared: &Shared, message: String) {
 
 fn start_dictation_worker(shared: Arc<Shared>) {
     let cfg = shared.config.lock().unwrap().clone();
+    // Disabled dictation ignores every trigger silently, like the unregistered hotkey.
+    if !cfg.enabled {
+        return;
+    }
     if !(shared.can_dictate)() {
         report_error(
             &shared,
@@ -533,21 +541,20 @@ fn hotkey_thread(shared: Arc<Shared>, rx: Receiver<HotkeyMsg>) {
             (shared.on_event)(DictationEvent::HotkeyStatus { ok: true, label });
             return;
         }
-        let ok = match manager.as_ref() {
-            Some(m) => {
-                let hk = hotkey_for(cfg.hotkey);
-                match m.register(hk) {
-                    Ok(()) => {
-                        *main_key = Some(hk);
-                        true
-                    }
-                    Err(e) => {
-                        eprintln!("cronista: dictation: could not register {label}: {e}");
-                        false
-                    }
-                }
+        let Some(m) = manager.as_ref() else {
+            (shared.on_event)(DictationEvent::HotkeyUnavailable);
+            return;
+        };
+        let hk = hotkey_for(cfg.hotkey);
+        let ok = match m.register(hk) {
+            Ok(()) => {
+                *main_key = Some(hk);
+                true
             }
-            None => false,
+            Err(e) => {
+                eprintln!("cronista: dictation: could not register {label}: {e}");
+                false
+            }
         };
         (shared.on_event)(DictationEvent::HotkeyStatus { ok, label });
     };
@@ -744,10 +751,20 @@ mod tests {
         ];
         for (trigger, mode, phase, expected) in cases {
             assert_eq!(
-                decide(trigger, mode, phase),
+                decide(trigger, mode, phase, true),
                 expected,
                 "{trigger:?} in {mode:?} while {phase:?}"
             );
         }
+    }
+
+    #[test]
+    fn disabled_dictation_never_starts_but_can_still_stop() {
+        for mode in [Toggle, PushToTalk] {
+            assert_eq!(decide(Trigger::Pressed, mode, Idle, false), Action::Ignore);
+            assert_eq!(decide(Trigger::Cancel, mode, Recording, false), Action::Cancel);
+        }
+        assert_eq!(decide(Trigger::Pressed, Toggle, Recording, false), Action::Stop);
+        assert_eq!(decide(Trigger::Released, PushToTalk, Recording, false), Action::Stop);
     }
 }
